@@ -5,6 +5,8 @@
 #include <Preferences.h>
 #include <TFT_eSPI.h>
 
+#include "touch_input.h"
+
 extern TFT_eSPI tft;
 
 const char GAME_NS[] = "dino";
@@ -76,7 +78,7 @@ static void gameDrawDino(int x, int groundY, int lift) {
   }
 }
 
-void playGame(int pin) {
+void playGame() {
   unsigned long hi = gameHighScore();
   int w = tft.width();
   int groundY = tft.height() - 30;
@@ -89,10 +91,11 @@ void playGame(int pin) {
   tft.drawString("TAP TO JUMP!", w / 2, tft.height() / 2 - 20);
   delay(1400);
   tft.setTextDatum(TL_DATUM);
+  touchClear();   // ignore taps made before the game starts
 
   float dinoX = 40;
   float lift = 0.0f;      // height above ground (0 = grounded)
-  float liftVy = 0.0f;
+  float liftVy = 0.0f;    // positive = moving up
   const float GRAV = 0.55f;
   const float JUMP_V = 7.6f;
 
@@ -105,20 +108,19 @@ void playGame(int pin) {
   unsigned long lastFrame = 0;
   const unsigned long frameMs = 30;
   bool over = false;
-  bool jumpArmed = true; // rising-edge only jump
 
   while (!over) {
     unsigned long now = millis();
     if (now - lastFrame < frameMs) continue;
     lastFrame = now;
 
-    int reading = digitalRead(pin);
-    if (reading == HIGH && jumpArmed) jumpArmed = false;
-    if (reading == LOW && !jumpArmed) jumpArmed = true;
-    if (reading == HIGH && lift == 0 && liftVy == 0) liftVy = -JUMP_V; // grounded only
+    bool tapped = false;
+    TouchEdge edge;
+    while (touchNext(edge)) if (edge.down) tapped = true;
+    if (tapped && lift == 0) liftVy = JUMP_V; // grounded only
 
     // Physics
-    liftVy += GRAV;
+    liftVy -= GRAV;
     lift += liftVy;
     if (lift < 0) { lift = 0; liftVy = 0; }
 
@@ -193,4 +195,5 @@ void playGame(int pin) {
   }
   tft.setTextDatum(TL_DATUM);
   delay(2600);
+  touchClear();   // jump taps must not count as petting
 }

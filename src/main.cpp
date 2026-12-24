@@ -9,6 +9,7 @@
 #include <ArduinoJson.h>
 
 #include "animations.h"
+#include "touch_input.h"
 #include "dino_game.h"
 
 // --- Board ---
@@ -38,8 +39,7 @@ const unsigned long sensorReactCooldownMs = 30000; // >= 30s between reactions
 unsigned long lastSensorReactAt = 0;
 
 // --- Network (network stays on for the web dashboard + sleepy zone clock) ---
-const char* ssid = "jasodevi_2";
-const char* password = "CLEB4F06F6";
+#include "secrets.h"   // Wi-Fi name and password
 const long gmtOffsetSec = 5 * 3600 + 45 * 60; // Kathmandu = UTC+5:45
 const int daylightOffsetSec = 0;              // Nepal has no DST
 const char* ntpServer = "pool.ntp.org";
@@ -273,37 +273,6 @@ EnvState computeEnv() {
   return ENV_OK;
 }
 
-// --- Room HUD — DHT readout, small white text in the black band under the pet ---
-
-const int HUD_TEXT_Y = 220;   // GIF canvases end at y <= 203, so this band is animation-free
-const int HUD_TEMP_X = 60;    // temperature, bottom-left
-const int HUD_HUM_X  = 220;   // humidity, bottom-right
-
-// Last-painted values: repaint only when a reading actually changes.
-float sPaintedTemp = NAN;
-float sPaintedHum = NAN;
-
-void drawRoomHud(bool force = false) {
-  float t = lastKnownTemp;
-  float h = lastKnownHum;
-  if (!force && t == sPaintedTemp && h == sPaintedHum) return;
-  sPaintedTemp = t;
-  sPaintedHum = h;
-
-  tft.setTextDatum(MC_DATUM);
-  tft.setTextFont(2);
-  tft.setTextColor(TFT_WHITE, TFT_BLACK);
-
-  char buf[12];
-  if (!isnan(t)) snprintf(buf, sizeof(buf), "%.1fC", t);
-  else strcpy(buf, "--C");
-  tft.drawString(buf, HUD_TEMP_X, HUD_TEXT_Y);
-
-  if (!isnan(h)) snprintf(buf, sizeof(buf), "%.0f%%", h);
-  else strcpy(buf, "--%");
-  tft.drawString(buf, HUD_HUM_X, HUD_TEXT_Y);
-}
-
 // --- Top clock — time + date centered above the pet ---
 
 const char* const kMonths[12] = {"jan", "feb", "mar", "apr", "may", "jun",
@@ -329,7 +298,7 @@ void drawClock(bool force = false) {
 
 // --- Animation selection ---
 
-void handleTouch(int reading, unsigned long now);
+void handleTouch();
 void tickHappiness();
 
 const MochiGif* pickByMood(uint8_t mood) {
@@ -381,14 +350,12 @@ void playGif(const MochiGif* g) {
   Serial.printf("Playing %s (%dx%d)\n", g->name, gif.getCanvasWidth(), gif.getCanvasHeight());
 
   tft.fillScreen(TFT_BLACK);
-  drawRoomHud(true);
   drawClock(true);
   tft.startWrite();
   while (gif.playFrame(true, NULL)) {
-    handleTouch(digitalRead(touchPin), millis());
+    handleTouch();
     tickHappiness();
     readSensors();
-    drawRoomHud();
     drawClock();
     yield();
   }
@@ -427,7 +394,7 @@ const MochiGif* pickQuirk() {
 
 // --- Touch handling ---
 
-const unsigned long debounceMs = 250;
+const unsigned long minTapMs = 30;   // shorter than this is electrical noise
 const unsigned long longPressMs = 700;
 const unsigned long doubleTapMs = 400;
 unsigned long pressStartAt = 0;
@@ -436,40 +403,56 @@ int lastTouchRead = LOW;
 unsigned long lastTapReleaseAt = 0;
 bool sPlayGame = false;
 
-void handleTouch(int reading, unsigned long now) {
-  bool wasPressed = lastTouchRead == HIGH;
-  bool isPressed = reading == HIGH;
-  lastTouchRead = reading;
+void fireLongPress() {
+  longPressFired = true;
+  addHappiness(HAPPY_LONGPRESS_BOOST + streakBonus());
+  recordPet();
+  sPlayLove = true;
+}
 
-  if (isPressed && !wasPressed) {
-    pressStartAt = now;
+void onTouchEdge(bool down, unsigned long at) {
+  bool wasDown = lastTouchRead == HIGH;
+  if (down == wasDown) return;
+  lastTouchRead = down ? HIGH : LOW;
+
+  if (down) {
+    pressStartAt = at;
     longPressFired = false;
     return;
   }
 
-  if (isPressed && !longPressFired && (now - pressStartAt) >= longPressMs) {
-    longPressFired = true;
-    addHappiness(HAPPY_LONGPRESS_BOOST + streakBonus());
-    recordPet();
-    sPlayLove = true;
+  if (longPressFired) return;
+  unsigned long held = at - pressStartAt;
+  if (held >= longPressMs) {
+    fireLongPress();
     return;
   }
+  if (held < minTapMs) return;
 
-  if (!isPressed && wasPressed && !longPressFired && (now - pressStartAt) >= debounceMs) {
-    bool isDouble = lastTapReleaseAt != 0 && (now - lastTapReleaseAt) <= doubleTapMs;
-    lastTapReleaseAt = now;
-    if (isDouble) {
-      sPlayGame = true;
-      sPlayReaction = false;
-      sPlayLove = false;
-      return; // no happiness for the launch tap itself
-    }
-    addHappiness(HAPPY_TAP_BOOST + streakBonus());
-    recordPet();
-    sPlayReaction = true;
+  bool isDouble = lastTapReleaseAt != 0 && (at - lastTapReleaseAt) <= doubleTapMs;
+  lastTapReleaseAt = at;
+  if (isDouble) {
+    sPlayGame = true;
+    sPlayReaction = false;
+    sPlayLove = false;
+    return; // no happiness for the launch tap itself
   }
+  addHappiness(HAPPY_TAP_BOOST + streakBonus());
+  recordPet();
+  sPlayReaction = true;
 }
 
+void handleTouch() {
+  TouchEdge edge;
+  while (touchNext(edge)) onTouchEdge(edge.down, edge.at);
+
+  // Catch up with the pin in case an edge was dropped.
+  onTouchEdge(digitalRead(touchPin) == HIGH, millis());
+
+  if (lastTouchRead == HIGH && !longPressFired && millis() - pressStartAt >= longPressMs) {
+    fireLongPress();
+  }
+}
 // --- Network: get WiFi + the clock so sleepy zones work (bounded, never fatal) ---
 // WiFi stays ON so the web dashboard stays reachable.
 
@@ -632,9 +615,9 @@ void showIdentityCard();
 void setup() {
   Serial.begin(115200);
 
-  pinMode(touchPin, INPUT_PULLDOWN);
+  touchBegin(touchPin);
   dht.begin();
-  // Prime the DHT so the first HUD paint shows numbers (first read is often NaN).
+  // Prime the DHT so Pogo and the web page have readings right away (first read is often NaN).
   for (int i = 0; i < 3 && isnan(lastKnownTemp); i++) {
     float t = dht.readTemperature();
     float h = dht.readHumidity();
@@ -699,8 +682,7 @@ void showIdentityCard() {
 
 void loop() {
   unsigned long now = millis();
-  int reading = digitalRead(touchPin);
-  handleTouch(reading, now);
+  handleTouch();
   tickHappiness();
   readSensors();
 
@@ -716,7 +698,7 @@ void loop() {
 
   if (sPlayGame) {
     sPlayGame = false;
-    playGame(touchPin);
+    playGame();
   } else if (sPlayLove) {
     sPlayLove = false;
     g = nextSequential(MOOD_LOVE);

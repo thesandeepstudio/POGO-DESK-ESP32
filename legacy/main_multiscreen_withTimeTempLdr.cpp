@@ -10,8 +10,7 @@
 #include "BenzinBoldClock.h"
 #include "BenzinBoldSmall.h"
 
-const char* ssid = "jasodevi_2";
-const char* password = "CLEB4F06F6";
+#include "secrets.h"   // Wi-Fi name and password
 
 // Nepal Standard Time = UTC+5:45
 const long gmtOffsetSec = 5 * 3600 + 45 * 60;
