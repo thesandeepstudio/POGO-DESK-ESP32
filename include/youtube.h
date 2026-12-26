@@ -10,7 +10,8 @@
 const char* YT_NAME = "But Why, Rusty?";
 const char* YT_FEED = "https://www.youtube.com/feeds/videos.xml?channel_id=UCEqiqrL1UilvPnJKkrao9FA";
 const uint32_t YT_EVERY_MS = 15UL * 60000UL;
-const int YT_VIDEOS = 3;
+const int YT_VIDEOS = 3;         // shown one by one
+const int YT_TRACK = 15;         // counted for the channel, the feed has no more
 
 struct YtVideo {
   char id[12];
@@ -26,6 +27,11 @@ struct YtSaved {
 
 static YtVideo sYt[YT_VIDEOS] = {};
 static int sYtCount = 0;
+static int sYtYesterday = -1;     // views gained yesterday, -1 = not known yet
+// Views gained per day, [6] = today, -1 = not counted.
+struct YtWeek { uint32_t day; int32_t gain[7]; };
+static YtWeek sYtWeek = { 0, {-1, -1, -1, -1, -1, -1, -1} };
+static volatile uint32_t sYtViews = 0, sYtLikes = 0;   // all videos together
 static int sYtParty = -1;        // video that just reached a goal
 static uint32_t sYtPartyGoal = 0;
 static portMUX_TYPE sYtMux = portMUX_INITIALIZER_UNLOCKED;
@@ -69,16 +75,21 @@ static bool ytFetch() {
   http.end();
   if (code != 200) { Serial.printf("YouTube: %d\n", code); return false; }
 
-  YtSaved saved[YT_VIDEOS] = {}, next[YT_VIDEOS] = {};
-  YtVideo fresh[YT_VIDEOS] = {};
+  static YtSaved saved[YT_TRACK], next[YT_TRACK];   // static: too big for the task's stack
+  static YtVideo fresh[YT_TRACK];
+  memset(saved, 0, sizeof(saved));
+  memset(next, 0, sizeof(next));
+  memset(fresh, 0, sizeof(fresh));
   Preferences prefs;
   prefs.begin("yt", false);
-  if (prefs.getBytesLength("v1") == sizeof(saved)) prefs.getBytes("v1", saved, sizeof(saved));
+  size_t kept = prefs.getBytesLength("v1");
+  if (kept && kept <= sizeof(saved) && kept % sizeof(YtSaved) == 0) prefs.getBytes("v1", saved, kept);
   uint32_t day = (time(nullptr) + 5 * 3600 + 45 * 60) / 86400;   // Kathmandu day
 
-  int n = 0, party = -1, at = 0;
-  uint32_t partyGoal = 0;
-  while (n < YT_VIDEOS && (at = xml.indexOf("<entry>", at)) >= 0) {
+  int n = 0, party = -1, at = 0, gained = 0;
+  bool newDay = false;
+  uint32_t partyGoal = 0, allViews = 0, allLikes = 0;
+  while (n < YT_TRACK && (at = xml.indexOf("<entry>", at)) >= 0) {
     int end = xml.indexOf("</entry>", at);
     if (end < 0) break;
     String e = xml.substring(at, end);
@@ -98,9 +109,12 @@ static bool ytFetch() {
       s.day = day; s.base = v.views; s.goal = ytNextGoal(v.views);
     }
     if (v.views < s.last) v.views = s.last;   // the feed sometimes steps back
-    if (s.day != day) { s.day = day; s.base = s.last; }
+    if (s.day != day) {
+      if (s.day == day - 1) { gained += v.views - s.base; newDay = true; }
+      s.day = day; s.base = v.views;
+    }
     if (v.views >= s.goal) {
-      party = n;
+      if (n < YT_VIDEOS) party = n;
       while (ytNextGoal(s.goal) <= v.views) s.goal = ytNextGoal(s.goal);
       partyGoal = s.goal;
       s.goal = ytNextGoal(v.views);
@@ -108,14 +122,35 @@ static bool ytFetch() {
     s.last = v.views;
     v.today = v.views - s.base;
     v.goal = s.goal;
+    allViews += v.views;
+    allLikes += strtoul(ytBetween(e, "starRating count=\"", "\"").c_str(), nullptr, 10);
     n++;
   }
   if (n && memcmp(saved, next, sizeof(saved)) != 0) prefs.putBytes("v1", next, sizeof(next));
+  if (newDay) { prefs.putInt("gain", gained); prefs.putULong("gainDay", day); }
+  int yesterday = prefs.getULong("gainDay", 0) == day ? prefs.getInt("gain", -1) : -1;
+  YtWeek week = { 0, {-1, -1, -1, -1, -1, -1, -1} }, old;
+  if (prefs.getBytesLength("week") == sizeof(week)) prefs.getBytes("week", &week, sizeof(week));
+  old = week;
+  if (n) {
+    int moved = week.day && day >= week.day && day - week.day < 7 ? day - week.day : 7;
+    for (int i = 0; i < 7; i++) week.gain[i] = i + moved < 7 ? week.gain[i + moved] : -1;
+    week.day = day;
+    if (yesterday >= 0) week.gain[5] = max(week.gain[5], (int32_t)yesterday);
+    int32_t today = 0;
+    for (int i = 0; i < n; i++) today += fresh[i].today;
+    week.gain[6] = max(week.gain[6], today);
+    if (memcmp(&old, &week, sizeof(week)) != 0) prefs.putBytes("week", &week, sizeof(week));
+  }
   prefs.end();
   if (!n) return false;
+  sYtYesterday = yesterday;
+  sYtViews = allViews;
+  sYtLikes = allLikes;
   portENTER_CRITICAL(&sYtMux);
   memcpy(sYt, fresh, sizeof(sYt));
-  sYtCount = n;
+  sYtCount = min(n, YT_VIDEOS);
+  sYtWeek = week;
   if (party >= 0) { sYtParty = party; sYtPartyGoal = partyGoal; }
   portEXIT_CRITICAL(&sYtMux);
   Serial.printf("YouTube: %d videos, newest %lu views\n", n, (unsigned long)fresh[0].views);
@@ -130,10 +165,26 @@ static bool ytGet(int i, YtVideo& out) {
   return ok;
 }
 
+static YtWeek ytWeekNow() {
+  portENTER_CRITICAL(&sYtMux);
+  YtWeek w = sYtWeek;
+  portEXIT_CRITICAL(&sYtMux);
+  return w;
+}
+
+static bool weatherFetch();      // in weather.h
+static bool channelFetch();      // in channel.h
+
+// Reads the videos every 15 minutes the weather every 30
+// and the channel page every hour.
 static void ytTask(void* arg) {
+  uint32_t videoAt = millis(), weatherAt = millis(), channelAt = millis();
   for (;;) {
     bool ready = WiFi.status() == WL_CONNECTED && time(nullptr) > 1700000000;
     if (!ready) { delay(3000); continue; }
-    delay(ytFetch() ? YT_EVERY_MS : 120000);
+    if ((int32_t)(millis() - videoAt) >= 0) videoAt = millis() + (ytFetch() ? YT_EVERY_MS : 120000);
+    if ((int32_t)(millis() - weatherAt) >= 0) weatherAt = millis() + (weatherFetch() ? 30UL * 60000UL : 120000);
+    if ((int32_t)(millis() - channelAt) >= 0) channelAt = millis() + (channelFetch() ? 3600000UL : 600000UL);
+    delay(2000);
   }
 }

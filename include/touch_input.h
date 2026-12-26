@@ -17,6 +17,8 @@ static volatile uint8_t sTouchHead = 0;   // written by the interrupt only
 static volatile uint8_t sTouchTail = 0;   // written by the reader only
 static uint8_t sTouchPin = 0;
 
+static volatile bool sWebTap = false;     // a tap from the web page, for the game
+
 static void IRAM_ATTR onTouchChange() {
   uint8_t next = (sTouchHead + 1) % TOUCH_QUEUE_LEN;
   if (next == sTouchTail) return;   // full: drop, the reader re-checks the pin
@@ -41,4 +43,5 @@ static bool touchNext(TouchEdge& edge) {
 
 static void touchClear() {
   sTouchTail = sTouchHead;
+  sWebTap = false;
 }

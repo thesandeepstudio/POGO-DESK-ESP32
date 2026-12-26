@@ -1,0 +1,141 @@
+// The page at http://pogo.local: a button for every screen, and buttons that
+// stand in for the touch pad.
+#pragma once
+
+const char kWebPage[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pogo</title>
+<style>
+  :root { --bg:#F0EEE6; --card:#FAF9F5; --ink:#141413; --soft:#6B6962; --line:#DAD7CB; --orange:#B4532F; --on:#F6D9CC; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#1B1B1A; --card:#262624; --ink:#F0EEE6; --soft:#A8A599; --line:#3E3D39; --orange:#E08A6B; --on:#57372B; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.4 system-ui, sans-serif; background:var(--bg); color:var(--ink); }
+  main { max-width:560px; margin:0 auto; padding:0 16px 40px; }
+  header { position:sticky; top:0; background:var(--bg); padding:14px 0 10px; border-bottom:1px solid var(--line); z-index:1; }
+  h1 { font-size:22px; margin:0; }
+  #now { color:var(--soft); margin:2px 0 0; min-height:22px; }
+  h2 { font-size:16px; margin:24px 0 2px; }
+  p { color:var(--soft); font-size:14px; margin:0 0 10px; }
+  .g { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:8px; margin-top:8px; }
+  button { min-height:50px; padding:8px 12px; font:inherit; text-align:left; color:var(--ink); background:var(--card);
+           border:1px solid var(--line); border-radius:12px; cursor:pointer; touch-action:manipulation; }
+  button:active { transform:scale(.97); }
+  button:focus-visible { outline:3px solid var(--orange); outline-offset:2px; }
+  button.on { background:var(--on); border-color:var(--orange); }
+  .big { width:100%; min-height:72px; font-size:19px; font-weight:600; text-align:center; margin-top:8px;
+         user-select:none; -webkit-user-select:none; }
+  dl { display:grid; grid-template-columns:1fr auto; gap:6px; margin:8px 0 0; }
+  dt { color:var(--soft); } dd { margin:0; }
+</style>
+</head>
+<body>
+<main>
+<header><h1>Pogo</h1><div id="now" role="status">Connecting...</div></header>
+
+<h2>Try everything</h2>
+<p>Shows every screen for 8 seconds, one after another.</p>
+<button id="all" class="big">Play all screens</button>
+
+<h2>Touch pad</h2>
+<p>Works like the touch pad until you connect one.</p>
+<button id="tap" class="big">Tap (jump in the game)</button>
+<div class="g" id="touch"></div>
+
+<h2>When Claude works</h2>
+<p>Examples for 12 seconds. Your real chats are not changed.</p>
+<div class="g" id="claude"></div>
+
+<h2>Everyday screens</h2>
+<div class="g" id="day"></div>
+
+<h2>Reminders and parties</h2>
+<div class="g" id="alert"></div>
+
+<h2>Do something</h2>
+<div class="g" id="do"></div>
+
+<h2>Pogo now</h2>
+<dl>
+  <dt>Happiness</dt><dd id="happy">--</dd>
+  <dt>Room</dt><dd id="room">--</dd>
+  <dt>Petting streak</dt><dd id="streak">--</dd>
+  <dt>Level</dt><dd id="level">--</dd>
+</dl>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const card = n => '/show?card=' + n, demo = q => '/demo?' + q;
+const groups = {
+  touch: [['Long press: hearts','/press?n=long'],['Double tap: dino game','/press?n=2','skip']],
+  claude: [['Coding',demo('s=working&k=coding')],['Reading',demo('s=working&k=reading')],
+    ['Searching',demo('s=working&k=searching')],['Designing',demo('s=working&k=designing')],
+    ['Running in background',demo('s=background')],['Done',demo('s=done')],
+    ['Needs you',demo('s=waiting')],['Problem',demo('s=error')],
+    ['3 jobs',demo('s=working&n=3')],['8 jobs',demo('s=working&n=8')]],
+  day: [['Sleeping + clock',card('sleep')],['Channel overview',card('channel')],['Subscriber goal',card('subs')],
+    ['Claude limits',card('limits')],['Weather',card('weather')],['Sun and moon',card('sun')],
+    ['Countdown',card('countdown')],['Question of the day',card('question')],['Pogo\'s level',card('level')],
+    ['Focus timer',card('focus')],['Petting',card('pet')]],
+  alert: [['Good morning',card('morning')],['Your day',card('day')],['Take a break',card('break')],
+    ['Limit is low',card('low')],['Room too cold',card('cold')],
+    ['Room too hot',card('hot')],['Video goal party',card('goal')],['Subscriber party',card('subsparty')],['Level up',card('levelup')]],
+  do: [['Focus timer on / off','/focus?q=1','skip'],['Clear "done" or "needs you"','/clear?q=1','skip']]
+};
+const list = [];
+let playing = 0, hold = 0;
+const say = (t, ms = 2500) => { $('now').textContent = t; hold = Date.now() + ms; };
+async function call(url, button) {
+  try {
+    const r = await fetch(url, { method: 'POST' }), text = await r.text();
+    if (!r.ok) throw 0;
+    document.querySelectorAll('button.on').forEach(b => b.classList.remove('on'));
+    if (button) button.classList.add('on');
+    say(text === 'ok' ? 'Showing: ' + button.textContent : text);
+    return true;
+  } catch (e) { say('Pogo did not answer. Same Wi-Fi?'); return false; }
+}
+for (const [id, items] of Object.entries(groups)) for (const [name, url, skip] of items) {
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.onclick = () => { stop(); call(url, b); };
+  $(id).append(b);
+  if (!skip) list.push([url, b]);
+}
+$('tap').onclick = () => { stop(); call('/press?n=1', null); };
+function stop() { playing++; $('all').textContent = 'Play all screens'; $('all').classList.remove('on'); }
+$('all').onclick = async () => {
+  const wasOn = $('all').textContent.startsWith('Stop');
+  stop();
+  if (wasOn) return;
+  const me = playing;
+  for (let i = 0; i < list.length; i++) {
+    $('all').textContent = 'Stop (' + (i + 1) + ' of ' + list.length + ')';
+    await call(list[i][0], list[i][1]);
+    say(list[i][1].textContent + ' (' + (i + 1) + ' of ' + list.length + ')', 9000);
+    await new Promise(r => setTimeout(r, 8000));
+    if (me !== playing) return;
+  }
+  stop();
+};
+async function refresh() {
+  try {
+    const c = await (await fetch('/claude')).json(), s = await (await fetch('/stats.json')).json(),
+          m = await (await fetch('/more.json')).json();
+    if (Date.now() > hold) $('now').textContent = 'On screen: ' + (c.game ? 'dino game' : c.card !== 'none' ? c.card : c.text || c.show);
+    $('happy').textContent = Math.round(s.happy) + ' of 100';
+    $('room').textContent = (Number.isFinite(s.temp) ? s.temp.toFixed(1) + ' °C' : '--') + ', ' + (Number.isFinite(s.hum) ? Math.round(s.hum) + ' % humid' : '--');
+    $('streak').textContent = s.streak + (s.streak === 1 ? ' day' : ' days');
+    $('level').textContent = m.level + ' (' + m.jobs + ' jobs done)';
+  } catch (e) { if (Date.now() > hold) $('now').textContent = 'Pogo is not answering. Same Wi-Fi?'; }
+  setTimeout(refresh, 2500);
+}
+refresh();
+</script>
+</body>
+</html>
+)rawliteral";

@@ -12,6 +12,8 @@
 #include "dino_game.h"
 #include "claude_status.h"
 #include "youtube.h"
+#include "weather.h"
+#include "channel.h"
 
 // --- Board ---
 const int touchPin = 21;
@@ -36,6 +38,9 @@ float ldrSmoothed = -1.0f;
 const long gmtOffsetSec = 5 * 3600 + 45 * 60; // Kathmandu = UTC+5:45
 const int daylightOffsetSec = 0;              // Nepal has no DST
 const char* ntpServer = "pool.ntp.org";
+
+#include "day.h"
+#include "questions.h"
 
 // --- Identity ---
 const char* PET_NAME = "Pogo";
@@ -180,6 +185,7 @@ uint16_t gScreenText = TFT_WHITE;
 
 void handleTouch();
 bool cardIsDue();   // in cards.h
+bool extraDue();    // in cards.h
 
 // --- Claude screens: the Claude mascot, drawn by code ---
 
@@ -394,7 +400,7 @@ void showClaudeScreen() {
 
   int paintedLook = -1, painted5 = -1, paintedWeek = -1, paintedMinute = -1;
   char painted[32] = "";
-  while (!touchActionPending() && !cardIsDue()) {
+  while (!touchActionPending() && !cardIsDue() && !extraDue()) {
     handleTouch();
     tickHappiness();
     readSensors();
@@ -489,6 +495,8 @@ bool longPressFired = false;
 int lastTouchRead = LOW;
 unsigned long lastTapReleaseAt = 0;
 bool sPlayGame = false;
+volatile bool sGameOn = false;
+int sTapCount = 0;
 
 void fireLongPress() {
   longPressFired = true;
@@ -519,11 +527,13 @@ void onTouchEdge(bool down, unsigned long at) {
   bool isDouble = lastTapReleaseAt != 0 && (at - lastTapReleaseAt) <= doubleTapMs;
   lastTapReleaseAt = at;
   if (isDouble) {
-    sPlayGame = true;
+    sTapCount++;                 // a third tap starts the focus timer, else the game
+    if (sTapCount == 3) { sTapCount = 0; lastTapReleaseAt = 0; focusToggle(); return; }
     sPlayReaction = false;
     sPlayLove = false;
     return; // no happiness for the launch tap itself
   }
+  sTapCount = 1;
   if (sCardTakesTap) { sCardTap = true; return; }   // tap = "seen it"
   if (claudeDismiss()) return;
   addHappiness(HAPPY_TAP_BOOST + streakBonus());
@@ -539,6 +549,11 @@ void handleTouch() {
 
   // Catch up with the pin in case an edge was dropped.
   onTouchEdge(digitalRead(touchPin) == HIGH, millis());
+
+  if (sTapCount == 2 && lastTouchRead == LOW && millis() - lastTapReleaseAt > doubleTapMs) {
+    sTapCount = 0;
+    sPlayGame = true;
+  }
 
   if (lastTouchRead == HIGH && !longPressFired && millis() - pressStartAt >= longPressMs) {
     fireLongPress();
@@ -585,76 +600,7 @@ void ensureWiFi() {
 // stats and pokes single-word state; it never touches the TFT, so no locking
 // is needed against the drawing code.
 
-const char kWebPage[] PROGMEM = R"rawliteral(<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pogo the Desk Pet</title>
-<style>
-  :root { color-scheme: dark; }
-  body { margin: 0; font-family: system-ui, sans-serif; background: #12141a; color: #e8eaf0; }
-  .wrap { max-width: 480px; margin: 0 auto; padding: 16px; }
-  h1 { font-size: 22px; margin: 4px 0 16px; }
-  .card { background: #1b1e27; border: 1px solid #2a2e3a; border-radius: 12px; padding: 14px 16px; margin-bottom: 12px; }
-  .row { display: flex; justify-content: space-between; margin: 6px 0; }
-  .lbl { color: #9aa0b0; }
-  .bar { height: 14px; background: #232733; border-radius: 8px; overflow: hidden; margin-top: 8px; }
-  .bar > div { height: 100%; border-radius: 8px; width: 0%; transition: width .4s ease; background: linear-gradient(90deg, #f4a261, #e76f51); }
-  button { width: 100%; padding: 14px; font-size: 16px; font-weight: 600; border: 0; border-radius: 12px; background: #e76f51; color: #fff; cursor: pointer; }
-  button:active { transform: scale(.97); }
-  .meta { color: #7b8295; font-size: 12px; text-align: center; margin-top: 12px; }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <h1>Pogo the Desk Pet</h1>
-  <div class="card">
-    <div class="row"><span class="lbl">Happiness</span><span><span id="happy">--</span> / 100</span></div>
-    <div class="bar"><div id="happyBar"></div></div>
-  </div>
-  <div class="card">
-    <div class="row"><span class="lbl">Temperature</span><span id="temp">--</span></div>
-    <div class="row"><span class="lbl">Humidity</span><span id="hum">--</span></div>
-    <div class="row"><span class="lbl">Light</span><span id="ldr">--</span></div>
-  </div>
-  <div class="card">
-    <div class="row"><span class="lbl">Petting streak</span><span id="streak">--</span></div>
-    <div class="row"><span class="lbl">Local time</span><span id="time">--</span></div>
-    <div class="row"><span class="lbl">WiFi RSSI</span><span id="rssi">--</span></div>
-  </div>
-  <button onclick="pet()">Pet Pogo remotely</button>
-  <p class="meta" id="status">Connecting…</p>
-</div>
-<script>
-const $ = id => document.getElementById(id);
-async function refresh() {
-  try {
-    const r = await fetch('/stats.json');
-    const d = await r.json();
-    $('happy').textContent = d.happy.toFixed(1);
-    $('happyBar').style.width = Math.max(0, Math.min(100, d.happy)) + '%';
-    $('temp').textContent = Number.isFinite(d.temp) ? d.temp.toFixed(1) + ' °C' : '--';
-    $('hum').textContent = Number.isFinite(d.hum) ? d.hum.toFixed(1) + ' %' : '--';
-    $('ldr').textContent = d.ldr.toFixed(0);
-    $('streak').textContent = d.streak;
-    $('time').textContent = d.clock ? new Date(d.ts * 1000).toLocaleString() : 'n/a';
-    $('rssi').textContent = d.rssi + ' dBm';
-    $('status').textContent = 'Live · refreshed ' + new Date().toLocaleTimeString();
-  } catch (e) {
-    $('status').textContent = 'Offline — waiting for Pogo to come back…';
-  }
-}
-async function pet() {
-  $('status').textContent = 'Petted!';
-  try { await fetch('/pet', { method: 'POST' }); } catch (e) {}
-}
-setInterval(refresh, 2000);
-refresh();
-</script>
-</body>
-</html>
-)rawliteral";
+#include "webpage.h"
 
 WebServer server(80);
 
@@ -710,6 +656,7 @@ void handleClaude() {
     claudeUpdate(id.c_str(), state, stamp,
                  server.arg("new") == "1", kind);
     if (server.arg("new") == "1") noteWork(stamp);
+    if (state == CL_DONE) dayAdd(1, 0, 0);
   }
   ClaudeView v = claudeView();
   JsonDocument doc;
@@ -717,6 +664,7 @@ void handleClaude() {
   char text[32] = "";
   if (v.state != CL_IDLE) claudeText(v, millis(), text, sizeof(text));
   doc["text"] = text;
+  doc["game"] = (bool)sGameOn;
   JsonArray jobs = doc["jobs"].to<JsonArray>();
   for (int i = 0; i < v.jobs; i++) jobs.add(claudeName(v.job[i].state));
   JsonArray kinds = doc["kinds"].to<JsonArray>();
@@ -735,11 +683,120 @@ void handleClaude() {
 void handleShow() {
   for (int i = 1; i < kCardCount; i++) {
     if (server.arg("card") != kCardNames[i]) continue;
+    sDemoAt = 0;
     sCardAsked = i;
     server.send(200, "text/plain", "ok");
     return;
   }
-  server.send(400, "text/plain", "card = sleep, video, limits, low, break or goal");
+  server.send(400, "text/plain", "unknown card");
+}
+
+// Answers the web page's buttons. A link opened by hand goes to the page instead.
+void answer(const String& text) {
+  if (!server.hasArg("q")) { server.sendHeader("Location", "/"); server.send(303, "text/plain", text); }
+  else server.send(200, "text/plain", text);
+}
+
+// /press?n=1, 2 or long: the web page's touch pad.
+void handlePress() {
+  String n = server.arg("n");
+  if (sGameOn) {
+    if (n == "1") sWebTap = true;
+    server.send(200, "text/plain", n == "1" ? "Jump!" : "The game is running");
+    return;
+  }
+  sDemoAt = n == "1" ? (uint32_t)sDemoAt : 0;
+  if (n == "2") {
+    sPlayGame = true;
+    server.send(200, "text/plain", "Dino game: use the Tap button to jump");
+  } else if (n == "long") {
+    addHappiness(HAPPY_LONGPRESS_BOOST);
+    recordPet();
+    sPlayLove = true;
+    server.send(200, "text/plain", "Long press: hearts");
+  } else if (n != "1") {
+    server.send(400, "text/plain", "n = 1, 2 or long");
+  } else if (sCardTakesTap) {
+    sCardTap = true;
+    server.send(200, "text/plain", "Tap: screen closed");
+  } else if (claudeDismiss()) {
+    server.send(200, "text/plain", "Tap: cleared");
+  } else {
+    addHappiness(HAPPY_TAP_BOOST);
+    recordPet();
+    sPlayReaction = true;
+    server.send(200, "text/plain", "Tap: Pogo wakes up");
+  }
+}
+
+// /demo?s=working&k=coding&n=3: an example of a Claude screen.
+void handleDemo() {
+  ClaudeState state;
+  if (!claudeParse(server.arg("s"), state) || state == CL_IDLE) {
+    server.send(400, "text/plain", "unknown example");
+    return;
+  }
+  int kind = 0;
+  for (int i = 0; i <= KIND_DESIGN; i++) if (server.arg("k") == kKindNames[i]) kind = i;
+  sCardAsked = CARD_NONE;
+  demoStart(state, kind, constrain(server.arg("n").toInt(), 1, CLAUDE_MAX_JOBS));
+  server.send(200, "text/plain", "ok");
+}
+
+// /clear = "seen it": the same as a tap, for when no touch pad is connected.
+void handleClear() {
+  if (sCardTakesTap) sCardTap = true;
+  else claudeDismiss();
+  answer("Cleared");
+}
+
+// /more.json: the numbers behind the extra screens.
+void handleMore() {
+  JsonDocument doc;
+  YtWeek w = ytWeekNow();
+  for (int i = 0; i < 7; i++) doc["week"][i] = w.gain[i];
+  doc["subs"] = sChannel.subs;
+  doc["subsGoal"] = sChannel.goal;
+  doc["videos"] = sChannel.videos;
+  doc["views"] = sYtViews;
+  doc["likes"] = sYtLikes;
+  Weather we = weatherNow();
+  doc["temp"] = we.now;
+  doc["sky"] = we.known ? weatherWord(we.code) : "unknown";
+  doc["sunUp"] = we.sunUp;
+  doc["sunDown"] = we.sunDown;
+  doc["jobs"] = sAllJobs;
+  doc["level"] = levelFor(sAllJobs);
+  doc["question"] = questionToday();
+  String out;
+  serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
+// /focus starts or stops the focus timer.
+void handleFocus() {
+  focusToggle();
+  answer(sFocusOn ? "Focus timer started" : "Focus timer stopped");
+}
+
+// /countdown?name=Client deadline&date=2027-01-15 (no date = back to New Year)
+void handleCountdown() {
+  Countdown c = {};
+  int y, m, d;
+  if (server.hasArg("date")) {
+    if (sscanf(server.arg("date").c_str(), "%d-%d-%d", &y, &m, &d) != 3 || y < 2026 || y > 2100 ||
+        m < 1 || m > 12 || d < 1 || d > 31 || !server.arg("name").length()) {
+      server.send(400, "text/plain", "Use /countdown?name=Deadline&date=2027-01-15");
+      return;
+    }
+    strlcpy(c.name, server.arg("name").c_str(), sizeof(c.name));
+    for (char* p = c.name; *p; p++) if (*p < 32 || *p > 126) *p = '?';
+    c.day = dayFromDate(y, m, d);
+  }
+  countSet(c);
+  int days = 0;
+  countNow(c, days);
+  server.send(200, "text/plain", String(days) + " days until " + c.name);
 }
 
 // GET /youtube: the numbers Pogo has now.
@@ -810,10 +867,16 @@ void startWebServer() {
   server.on("/claude", HTTP_ANY, handleClaude);
   server.on("/usage", HTTP_ANY, handleUsage);
   server.on("/show", HTTP_ANY, handleShow);
+  server.on("/focus", HTTP_ANY, handleFocus);
+  server.on("/more.json", HTTP_GET, handleMore);
+  server.on("/clear", HTTP_ANY, handleClear);
+  server.on("/press", HTTP_POST, handlePress);
+  server.on("/demo", HTTP_ANY, handleDemo);
+  server.on("/countdown", HTTP_ANY, handleCountdown);
   server.on("/youtube", HTTP_GET, handleYoutube);
   server.begin();
   xTaskCreatePinnedToCore(webTask, "web", 6144, NULL, 1, NULL, 0);
-  xTaskCreatePinnedToCore(ytTask, "youtube", 10240, NULL, 1, NULL, 0);
+  xTaskCreatePinnedToCore(ytTask, "internet", 12288, NULL, 1, NULL, 0);
 }
 
 void showIdentityCard();
@@ -841,6 +904,10 @@ void setup() {
 
   loadHappiness();
   loadStreak();
+  dayLoad();
+  channelLoad();
+  onceLoad();
+  countLoad();
   ensureWiFi();
   startWebServer();
   showIdentityCard();
@@ -902,14 +969,18 @@ void loop() {
 
   if (sPlayGame) {
     sPlayGame = false;
+    sGameOn = true;
     playGame();
+    sGameOn = false;
   } else if (sPlayLove) {
     sPlayLove = false;
     showCard(CARD_LOVE, 5000, false);
   } else if (sPlayReaction) {
     sPlayReaction = false;
     showCard(CARD_PET, 3500, false);
-  } else if (!showDueCard() && !showClaude()) {
+  } else if (showDueCard() || showFocus() || showExtraWhileWorking() || showClaude()) {
+    return;
+  } else {
     showQuietCard();
   }
 }

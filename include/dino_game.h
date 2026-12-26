@@ -117,6 +117,7 @@ void playGame() {
     bool tapped = false;
     TouchEdge edge;
     while (touchNext(edge)) if (edge.down) tapped = true;
+    if (sWebTap) { sWebTap = false; tapped = true; }
     if (tapped && lift == 0) liftVy = JUMP_V; // grounded only
 
     // Physics

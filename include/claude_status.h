@@ -122,8 +122,35 @@ static int claudeRank(ClaudeState s) {
   }
 }
 
+// An example for the web page: shown for a moment, the real jobs stay as they are.
+const uint32_t DEMO_MS = 12000;
+static volatile uint32_t sDemoAt = 0;    // 0 = no example
+static volatile uint8_t sDemoState = CL_IDLE, sDemoKind = KIND_CODE, sDemoJobs = 1;
+
+static bool demoOn() { return sDemoAt && millis() - sDemoAt < DEMO_MS; }
+
+static void demoStart(ClaudeState state, int kind, int jobs) {
+  sDemoAt = 0;
+  sDemoState = state;
+  sDemoKind = kind;
+  sDemoJobs = jobs;
+  sDemoAt = millis();
+}
+
 static ClaudeView claudeView() {
   ClaudeView v = {};
+  if (demoOn()) {
+    v.state = (ClaudeState)sDemoState;
+    v.jobs = sDemoJobs;
+    v.count[v.state] = v.jobs;
+    for (int i = 0; i < v.jobs; i++) {
+      snprintf(v.job[i].id, sizeof(v.job[i].id), "demo%d", i);
+      v.job[i].state = v.state;
+      v.job[i].kind = (ClaudeKind)((sDemoKind + i) % 4);
+      v.job[i].since = sDemoAt;
+    }
+    return v;
+  }
   ClaudeJob all[CLAUDE_SLOTS];
   int n = 0;
   portENTER_CRITICAL(&sClaudeMux);
@@ -160,6 +187,7 @@ static ClaudeView claudeView() {
 // A tap means "seen it": clears needs you, problem and done. When there is
 // only background work, it clears that. Working always stays.
 static bool claudeDismiss() {
+  if (demoOn()) { sDemoAt = 0; return true; }
   bool cleared = false;
   portENTER_CRITICAL(&sClaudeMux);
   uint32_t now = millis();
