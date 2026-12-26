@@ -2,15 +2,16 @@
 #include <WiFi.h>
 #include <time.h>
 #include <TFT_eSPI.h>
-#include <AnimatedGIF.h>
 #include <Preferences.h>
 #include <DHT.h>
 #include <WebServer.h>
+#include <ESPmDNS.h>
 #include <ArduinoJson.h>
 
-#include "animations.h"
 #include "touch_input.h"
 #include "dino_game.h"
+#include "claude_status.h"
+#include "youtube.h"
 
 // --- Board ---
 const int touchPin = 21;
@@ -29,14 +30,6 @@ float lastKnownTemp = NAN;
 float lastKnownHum = NAN;
 float ldrSmoothed = -1.0f;
 
-const float HOT_T = 30.0f;      // >= triggers hot reaction
-const float COLD_T = 12.0f;     // <= triggers cold reaction
-const float HUMID_RH = 80.0f;   // >= triggers humid reaction
-const float DARK_LDR = 15.0f;   // smoothed raw ADC below = "dark room"
-
-enum EnvState { ENV_OK, ENV_HOT, ENV_COLD, ENV_HUMID, ENV_DARK };
-const unsigned long sensorReactCooldownMs = 30000; // >= 30s between reactions
-unsigned long lastSensorReactAt = 0;
 
 // --- Network (network stays on for the web dashboard + sleepy zone clock) ---
 #include "secrets.h"   // Wi-Fi name and password
@@ -51,11 +44,6 @@ const int PET_BIRTH_DAY = 19;    // 1-31
 
 // --- Display ---
 TFT_eSPI tft = TFT_eSPI();
-AnimatedGIF gif;
-
-// GIF centered on screen (computed per animation, used by GIFDraw)
-int gGifX = 0;
-int gGifY = 0;
 
 // --- Happiness — persistent stat (ESP32 NVS) ---
 const char* HAPPY_NS = "mochi";
@@ -69,7 +57,7 @@ float happy = HAPPY_START;
 unsigned long lastHappyTickAt = 0;
 const unsigned long happyTickMs = 5000;
 
-// --- Petting reactions (flags consumed after the current GIF finishes) ---
+// --- Petting reactions (loop() shows them) ---
 bool sPlayReaction = false;
 bool sPlayLove = false;
 
@@ -165,86 +153,6 @@ float streakBonus() {
   return n * 0.5f;
 }
 
-// --- GIF draw callback (line-based, palette -> RGB565 into TFT, centered) ---
-
-#define BUFFER_SIZE 256
-uint16_t usTemp[BUFFER_SIZE];
-
-void GIFDraw(GIFDRAW* pDraw) {
-  uint8_t* s;
-  uint16_t* d;
-  int x, y, iWidth, iCount;
-
-  iWidth = pDraw->iWidth;
-  if (pDraw->iX > tft.width()) return;
-  if (iWidth + pDraw->iX > tft.width()) iWidth = tft.width() - pDraw->iX;
-  uint16_t* usPalette = pDraw->pPalette;
-
-  x = pDraw->iX + gGifX;
-  y = pDraw->iY + pDraw->y + gGifY;
-  if (y >= tft.height() || x >= tft.width() || iWidth < 1) return;
-
-  s = pDraw->pPixels;
-  if (pDraw->ucDisposalMethod == 2) {
-    for (int i = 0; i < iWidth; i++) {
-      if (s[i] == pDraw->ucTransparent) s[i] = pDraw->ucBackground;
-    }
-    pDraw->ucHasTransparency = 0;
-  }
-
-  if (pDraw->ucHasTransparency) {
-    uint8_t* pEnd;
-    uint8_t c, ucTransparent = pDraw->ucTransparent;
-    pEnd = s + iWidth;
-    x = 0;
-    iCount = 0;
-    while (x < iWidth) {
-      c = ucTransparent - 1;
-      d = &usTemp[0];
-      while (c != ucTransparent && s < pEnd && iCount < BUFFER_SIZE) {
-        c = *s++;
-        if (c == ucTransparent) {
-          s--;
-        } else {
-          *d++ = usPalette[c];
-          iCount++;
-        }
-      }
-      if (iCount) {
-        tft.setAddrWindow(pDraw->iX + gGifX + x, y, iCount, 1);
-        tft.pushPixels(usTemp, iCount);
-        x += iCount;
-        iCount = 0;
-      }
-      c = ucTransparent;
-      while (c == ucTransparent && s < pEnd) {
-        c = *s++;
-        if (c == ucTransparent) x++;
-        else s--;
-      }
-    }
-  } else {
-    s = pDraw->pPixels;
-    if (iWidth <= BUFFER_SIZE) {
-      for (iCount = 0; iCount < iWidth; iCount++) usTemp[iCount] = usPalette[*s++];
-      tft.setAddrWindow(pDraw->iX + gGifX, y, iWidth, 1);
-      tft.pushPixels(usTemp, iWidth);
-    } else {
-      iCount = 0;
-      for (int i = 0; i < BUFFER_SIZE; i++) usTemp[i] = usPalette[*s++];
-      tft.setAddrWindow(pDraw->iX + gGifX, y, BUFFER_SIZE, 1);
-      tft.pushPixels(usTemp, BUFFER_SIZE);
-      iCount = BUFFER_SIZE;
-      while (iCount < iWidth) {
-        int n = iWidth - iCount;
-        if (n > BUFFER_SIZE) n = BUFFER_SIZE;
-        for (int i = 0; i < n; i++) usTemp[i] = usPalette[*s++];
-        tft.pushPixels(usTemp, n);
-        iCount += n;
-      }
-    }
-  }
-}
 
 // --- Weather sensing ---
 
@@ -265,103 +173,303 @@ void readSensors() {
   }
 }
 
-EnvState computeEnv() {
-  if (ldrSmoothed >= 0 && ldrSmoothed < DARK_LDR) return ENV_DARK;
-  if (!isnan(lastKnownTemp) && lastKnownTemp >= HOT_T) return ENV_HOT;
-  if (!isnan(lastKnownTemp) && lastKnownTemp <= COLD_T) return ENV_COLD;
-  if (!isnan(lastKnownHum) && lastKnownHum >= HUMID_RH) return ENV_HUMID;
-  return ENV_OK;
-}
 
-// --- Top clock — time + date centered above the pet ---
 
-const char* const kMonths[12] = {"jan", "feb", "mar", "apr", "may", "jun",
-                                 "jul", "aug", "sep", "oct", "nov", "dec"};
-
-int sPaintedMinute = -1;   // repaint clock only at minute boundaries
-
-void drawClock(bool force = false) {
-  struct tm ti;
-  if (!sClockValid || !getLocalTime(&ti, 0)) return;
-  int minute = ti.tm_hour * 60 + ti.tm_min;
-  if (!force && minute == sPaintedMinute) return;
-  sPaintedMinute = minute;
-
-  tft.setTextDatum(MC_DATUM);
-  tft.setTextFont(2);
-  tft.setTextColor(TFT_WHITE, TFT_BLACK);
-
-  char buf[24];
-  snprintf(buf, sizeof(buf), "%02d : %02d  %d %s", ti.tm_hour, ti.tm_min, ti.tm_mday, kMonths[ti.tm_mon]);
-  tft.drawString(buf, tft.width() / 2, 18);
-}
-
-// --- Animation selection ---
+uint16_t gScreenBg = TFT_BLACK;   // the Claude screens use their own colors
+uint16_t gScreenText = TFT_WHITE;
 
 void handleTouch();
-void tickHappiness();
+bool cardIsDue();   // in cards.h
 
-const MochiGif* pickByMood(uint8_t mood) {
-  int n = 0;
-  for (int i = 0; i < kGifCount; i++) if (kGifs[i].mood == mood) n++;
-  if (n == 0) return nullptr;
-  int idx = random(n);
-  int seen = 0;
-  for (int i = 0; i < kGifCount; i++) {
-    if (kGifs[i].mood == mood) {
-      if (seen == idx) return &kGifs[i];
-      seen++;
+// --- Claude screens: the Claude mascot, drawn by code ---
+
+bool touchActionPending();
+bool isSleepZone();
+
+enum MascotColor : uint8_t { M_BG, M_ORANGE, M_DARK, M_GREY, M_LIGHT, M_YELLOW, M_GREEN, M_BLUE, M_RED, M_SIGN,
+                             M_TEXT, M_WHITE, M_BROWN, M_PALE };
+enum MascotEyes : uint8_t { EYES_OPEN, EYES_BLINK, EYES_HAPPY, EYES_CROSS, EYES_TIRED };
+
+// Draws in units of a 160 x 132 box, one box per job, scaled to fit the screen.
+struct JobBox {
+  TFT_eSprite& c;
+  int ox, oy, k;                 // k = size in 64ths
+  void rect(int x, int y, int w, int h, uint8_t color) const {
+    int x1 = ox + x * k / 64, y1 = oy + y * k / 64;
+    int x2 = ox + (x + w) * k / 64, y2 = oy + (y + h) * k / 64;
+    c.fillRect(x1, y1, max(1, x2 - x1), max(1, y2 - y1), color);
+  }
+};
+
+// The mascot is 128 x 80: body, two arms, four legs, two eyes.
+void drawMascot(const JobBox& b, int x, int y, int armL, int armR, uint8_t color, MascotEyes eyes, int look = 0) {
+  b.rect(x + 16, y, 96, 64, color);
+  b.rect(x, y + 32 + armL, 16, 16, color);
+  b.rect(x + 112, y + 32 + armR, 16, 16, color);
+  static const uint8_t legs[] = {24, 40, 80, 96};
+  for (uint8_t l : legs) b.rect(x + l, y + 64, 8, 16, color);
+
+  for (int e = 0; e < 2; e++) {
+    int ex = x + (e ? 84 : 32) + look;   // each eye sits in a 12 x 16 box
+    int ey = y + 16;
+    switch (eyes) {
+      case EYES_OPEN:  b.rect(ex + 2, ey, 8, 16, M_DARK); break;
+      case EYES_BLINK: b.rect(ex, ey + 8, 12, 4, M_DARK); break;
+      case EYES_HAPPY:
+        b.rect(ex, ey + 6, 4, 6, M_DARK);
+        b.rect(ex + 4, ey + 2, 4, 4, M_DARK);
+        b.rect(ex + 8, ey + 6, 4, 6, M_DARK);
+        break;
+      case EYES_TIRED:
+        b.rect(ex, ey + 4, 12, 3, M_DARK);
+        b.rect(ex + 2, ey + 7, 8, 7, M_DARK);
+        break;
+      case EYES_CROSS:
+        for (int i = 0; i < 3; i++) {
+          b.rect(ex + i * 4, ey + 2 + i * 4, 4, 4, M_DARK);
+          b.rect(ex + 8 - i * 4, ey + 2 + i * 4, 4, 4, M_DARK);
+        }
+        break;
     }
   }
-  return nullptr;
 }
 
-int sAnimIndex = 0;
-bool sWasSleepZone = false;
+void drawJob(const JobBox& b, ClaudeState state, ClaudeKind kind, uint32_t now) {
+  const int X = 16;
+  const float t = now / 1000.0f;
+  bool blink = now % 3400 < 140;
 
-// Sequential loop through every animation of the given mood.
-const MochiGif* nextSequential(uint8_t mood) {
-  for (int i = 0; i < kGifCount; i++) {
-    sAnimIndex = (sAnimIndex + 1) % kGifCount;
-    if (kGifs[sAnimIndex].mood == mood) return &kGifs[sAnimIndex];
+  MascotEyes look = blink ? EYES_BLINK : EYES_OPEN;
+  if (state == CL_WORKING && kind == KIND_READ) {           // an open book
+    static const int8_t looks[] = {-4, 0, 4};
+    drawMascot(b, X, 32, 10, 10, M_ORANGE, look, looks[(now / 500) % 3]);
+    b.rect(28, 82, 50, 36, M_WHITE);
+    b.rect(82, 82, 50, 36, M_WHITE);
+    b.rect(78, 80, 4, 40, M_BLUE);
+    for (int i = 0; i < 3; i++) {
+      b.rect(34, 90 + i * 8, 36, 2, M_GREY);
+      b.rect(88, 90 + i * 8, 36, 2, M_GREY);
+    }
+  } else if (state == CL_WORKING && kind == KIND_SEARCH) {  // a magnifying glass
+    int m = (int)(sinf(now / 400.0f) * 18);
+    drawMascot(b, X, 32, 0, -10, M_ORANGE, look, m / 4);
+    int x = 104 + m;
+    b.rect(x, 34, 30, 5, M_DARK);
+    b.rect(x, 59, 30, 5, M_DARK);
+    b.rect(x - 2, 34, 5, 30, M_DARK);
+    b.rect(x + 27, 34, 5, 30, M_DARK);
+    b.rect(x + 3, 39, 24, 20, M_WHITE);
+    b.rect(x + 27, 64, 7, 16, M_DARK);
+  } else if (state == CL_WORKING && kind == KIND_DESIGN) {  // a brush and paint
+    int h = (now / 250) % 2 * 8;
+    drawMascot(b, X, 32, 8, -10 - h, M_ORANGE, look);
+    b.rect(136, 30 - h, 6, 34, M_GREY);
+    b.rect(134, 20 - h, 10, 12, M_BLUE);
+    static const uint8_t paint[] = {M_RED, M_YELLOW, M_GREEN, M_BLUE};
+    for (int i = 0; i < 4; i++) b.rect(30 + i * 26, 108 + 6, 20, 8, paint[i]);
+  } else if (state == CL_WORKING) {       // typing on a laptop
+    static const int8_t looks[] = {0, -4, 0, 4};
+    int tap = (now / 130) % 2;
+    drawMascot(b, X, 32 + (now / 260) % 2, tap ? 6 : 12, tap ? 12 : 6, M_ORANGE,
+               look, looks[(now / 1100) % 4]);
+    b.rect(36, 82, 88, 40, M_GREY);
+    b.rect(26, 120, 108, 6, M_DARK);
+    b.rect(74, 98, 12, 8, M_WHITE);
+  } else if (state == CL_BACKGROUND) {    // watching a progress bar
+    int pos = (now / 14) % 200;
+    int seg = pos < 100 ? pos : 200 - pos;
+    drawMascot(b, X, 22, 0, 0, M_ORANGE, blink ? EYES_BLINK : EYES_OPEN, seg / 10 - 5);
+    b.rect(4, 112, 152, 16, M_LIGHT);
+    b.rect(7 + seg, 115, 46, 10, M_ORANGE);
+  } else if (state == CL_WAITING) {       // red, jumping and waving
+    int jump = (int)(fabsf(sinf(t * 5)) * 16);
+    int wave = (now / 180) % 2 ? -32 : -20;
+    drawMascot(b, X, 48 - jump, 0, wave, M_RED, blink ? EYES_BLINK : EYES_OPEN);
+    if (now % 700 < 480) {
+      b.rect(74, 0, 12, 18, M_SIGN);
+      b.rect(74, 22, 12, 8, M_SIGN);
+    }
+  } else if (state == CL_DONE) {          // green, arms up
+    int hop = (int)(fabsf(sinf(t * 6)) * 12);
+    drawMascot(b, X, 48 - hop, -28, -28, M_GREEN, EYES_HAPPY);
+  } else {                                // grey and dizzy, with a sweat drop
+    int shake = now % 1600 < 400 ? ((now / 60) % 2 ? 3 : -3) : 0;
+    drawMascot(b, X + shake, 48, 14, 14, M_GREY, EYES_CROSS);
+    b.rect(148, 34 + (now / 40) % 40, 6, 10, M_BLUE);
   }
-  return nullptr;
 }
 
-// Sequential full rotation through ALL animations except sleep zone ones
-// (sleepy, drowsy, yawn play only during 22:00–7:00).
-const MochiGif* nextSequentialAll() {
-  for (int i = 0; i < kGifCount; i++) {
-    sAnimIndex = (sAnimIndex + 1) % kGifCount;
-    if (kGifs[sAnimIndex].mood != MOOD_SLEEPY) return &kGifs[sAnimIndex];
+bool claudeAllDone(const ClaudeView& v) { return v.state == CL_DONE; }
+
+// One mascot per job, in rows: 1-2 in one row, 3-4 in two rows of 2, 5-6 in two
+// rows of 3, 7-8 in three rows. Everything finished: one big party.
+void drawJobs(TFT_eSprite& c, const ClaudeView& v, uint32_t now) {
+  bool party = claudeAllDone(v);
+  int n = party ? 1 : v.jobs;
+  c.fillSprite(M_BG);
+  if (party) {
+    static const uint8_t colors[] = {M_YELLOW, M_ORANGE, M_BLUE, M_RED};
+    for (int i = 0; i < 26; i++) {
+      int y = (int)((now / (14 + i % 5 * 3) + i * 37) % (c.height() + 6)) - 6;
+      c.fillRect((i * 53) % (c.width() - 6), y, 6, 6, colors[i % 4]);
+    }
   }
-  return nullptr;
+  int cols = n < 3 ? n : n < 5 ? 2 : 3;
+  int rows = (n + cols - 1) / cols;
+  int w = c.width() / cols, h = c.height() / rows;
+  int label = rows < 3 && !party ? 16 : 0;    // room for "coding", "reading"...
+  int k = min(min((w - 6) * 64 / 160, (h - label - 4) * 64 / 132), 86);
+  for (int i = 0; i < n; i++) {
+    int row = i / cols;
+    int inRow = min(cols, n - row * cols);
+    int left = (c.width() - inRow * w) / 2;   // a short row sits in the middle
+    int x = left + (i % cols) * w;
+    JobBox b = { c, x + (w - 160 * k / 64) / 2, row * h + (h - label - 132 * k / 64) / 2, k };
+    drawJob(b, party ? CL_DONE : v.job[i].state, v.job[i].kind, now + i * 370);
+    if (!label || v.job[i].state != CL_WORKING) continue;
+    c.setTextFont(2);
+    c.setTextColor(M_TEXT);
+    c.setTextDatum(MC_DATUM);
+    c.drawString(kKindNames[v.job[i].kind], x + w / 2, (row + 1) * h - 9);
+  }
 }
 
-void playGif(const MochiGif* g) {
-  if (!g) return;
-  if (!gif.open((uint8_t*)g->data, g->size, GIFDraw)) return;
+// The one text line at the top.
+void claudeText(const ClaudeView& v, uint32_t now, char* out, size_t n) {
+  int busy = v.count[CL_WORKING], back = v.count[CL_BACKGROUND], run = busy + back;
+  int done = v.count[CL_DONE], wait = v.count[CL_WAITING], bad = v.count[CL_ERROR];
+  if (wait) {
+    if (wait > 1) snprintf(out, n, "%d need you!", wait);
+    else strlcpy(out, "Needs you!", n);
+  } else if (bad) {
+    if (bad > 1) snprintf(out, n, "%d problems", bad);
+    else strlcpy(out, "Problem", n);
+  } else if (claudeAllDone(v)) {
+    strlcpy(out, "All done!", n);
+  } else if (run == 1 && !done) {
+    uint32_t sec = (now - v.job[0].since) / 1000;
+    const char* word = busy ? "Working" : "Background";
+    if (sec >= 3600) snprintf(out, n, "%s %u:%02u:%02u", word, sec / 3600, sec / 60 % 60, sec % 60);
+    else snprintf(out, n, "%s %u:%02u", word, sec / 60, sec % 60);
+  } else {
+    const char* word = back ? "running" : "working";
+    if (done) snprintf(out, n, "%d %s, %d done", run, word, done);
+    else snprintf(out, n, "%d %s", run, word);
+  }
+}
 
-  gGifX = (tft.width() - gif.getCanvasWidth()) / 2;
-  gGifY = (tft.height() - gif.getCanvasHeight()) / 2;
-  if (gGifX < 0) gGifX = 0;
-  if (gGifY < 0) gGifY = 0;
+// One limit as a thin bar: name, bar, percent.
+void drawUsageBar(int x, int bx, const char* name, uint8_t percent, uint16_t empty, uint16_t fill) {
+  const int y = 230, w = 60;
+  tft.setTextFont(2);
+  tft.setTextColor(gScreenText, gScreenBg);
+  tft.setTextDatum(ML_DATUM);
+  tft.drawString(name, x, y);
+  int on = w * min<int>(percent, 100) / 100;
+  tft.fillRect(bx, y - 3, on, 6, percent >= 80 ? tft.color565(205, 60, 50) : fill);
+  tft.fillRect(bx + on, y - 3, w - on, 6, empty);
+  char p[8];
+  snprintf(p, sizeof(p), "%d%%", percent);
+  tft.setTextPadding(34);
+  tft.drawString(p, bx + w + 5, y);
+  tft.setTextPadding(0);
+}
 
-  Serial.printf("Playing %s (%dx%d)\n", g->name, gif.getCanvasWidth(), gif.getCanvasHeight());
+// The background color tells the status from across the room.
+uint16_t claudeBackground(ClaudeState state, bool night) {
+  switch (state) {
+    case CL_WAITING: return night ? tft.color565(90, 31, 26) : tft.color565(246, 201, 194);
+    case CL_DONE:    return night ? tft.color565(36, 64, 27) : tft.color565(207, 227, 191);
+    case CL_ERROR:   return night ? tft.color565(58, 57, 54) : tft.color565(214, 212, 204);
+    default:         return night ? tft.color565(38, 38, 36) : tft.color565(240, 238, 230);
+  }
+}
 
-  tft.fillScreen(TFT_BLACK);
-  drawClock(true);
-  tft.startWrite();
-  while (gif.playFrame(true, NULL)) {
+// Shows the mascots until all jobs are gone or somebody pets Pogo.
+void showClaudeScreen() {
+  const int W = 280, H = 188, TOP = 27;
+  TFT_eSprite scene(&tft);
+  scene.setColorDepth(4);
+  if (!scene.createSprite(W, H)) { delay(100); return; }
+
+  int paintedLook = -1, painted5 = -1, paintedWeek = -1, paintedMinute = -1;
+  char painted[32] = "";
+  while (!touchActionPending() && !cardIsDue()) {
     handleTouch();
     tickHappiness();
     readSensors();
-    drawClock();
-    yield();
+    ClaudeView v = claudeView();
+    if (v.state == CL_IDLE) break;
+    uint32_t now = millis();
+    bool night = isSleepZone();           // softer for the eyes at night
+    uint16_t empty = night ? tft.color565(80, 80, 76) : tft.color565(205, 202, 190);
+    uint16_t orange = tft.color565(217, 119, 87);
+
+    ClaudeState mood = v.state == CL_BACKGROUND ? CL_WORKING : v.state;
+    int look = mood * 2 + night;
+    if (look != paintedLook) {            // new background: paint everything again
+      paintedLook = look;
+      gScreenBg = claudeBackground(mood, night);
+      gScreenText = night ? tft.color565(240, 238, 230) : tft.color565(20, 20, 19);
+      uint16_t red = tft.color565(205, 60, 50);
+      uint16_t palette[16] = {
+        gScreenBg, orange, tft.color565(20, 20, 19), tft.color565(119, 117, 110),
+        empty, tft.color565(240, 180, 40), tft.color565(94, 143, 69),
+        tft.color565(90, 145, 205), red, night ? (uint16_t)TFT_WHITE : red,
+        gScreenText, TFT_WHITE
+      };
+      scene.createPalette(palette, 16);
+      tft.fillScreen(gScreenBg);
+      painted5 = paintedWeek = paintedMinute = -1;
+      painted[0] = 0;
+    }
+
+    drawJobs(scene, v, now);
+    scene.pushSprite(0, TOP);
+
+    char text[32];
+    claudeText(v, now, text, sizeof(text));
+    if (strcmp(text, painted) != 0) {
+      strlcpy(painted, text, sizeof(painted));
+      tft.setFreeFont(&FreeSansBold9pt7b);
+      tft.setTextColor(gScreenText, gScreenBg);
+      tft.setTextDatum(ML_DATUM);
+      tft.setTextPadding(215);
+      tft.drawString(text, 8, 13);
+      tft.setTextPadding(0);
+    }
+    struct tm ti;
+    if (sClockValid && getLocalTime(&ti, 0) && ti.tm_min != paintedMinute) {
+      paintedMinute = ti.tm_min;
+      char clock[8];
+      snprintf(clock, sizeof(clock), "%02d:%02d", ti.tm_hour, ti.tm_min);
+      tft.setTextFont(2);
+      tft.setTextColor(gScreenText, gScreenBg);
+      tft.setTextDatum(MR_DATUM);
+      tft.drawString(clock, 272, 13);
+    }
+    ClaudeUsage u = usageNow();
+    if (u.known && (u.hours5 != painted5 || u.week != paintedWeek)) {
+      painted5 = u.hours5;
+      paintedWeek = u.week;
+      drawUsageBar(8, 30, "5h", u.hours5, empty, orange);
+      drawUsageBar(140, 180, "Week", u.week, empty, orange);
+    }
+    delay(5);
   }
-  gif.close();
-  tft.endWrite();
-  tft.fillScreen(TFT_BLACK);
+
+  scene.deleteSprite();
+  tft.setTextFont(2);
+  tft.setTextDatum(TL_DATUM);
+}
+
+#include "cards.h"
+
+// Returns true when a Claude screen was shown.
+bool showClaude() {
+  if (claudeView().state == CL_IDLE) return false;
+  showClaudeScreen();
+  return true;
 }
 
 bool isSleepZone() {
@@ -369,27 +477,6 @@ bool isSleepZone() {
   struct tm timeinfo;
   if (!getLocalTime(&timeinfo, 0)) return false;
   return (timeinfo.tm_hour >= 22 || timeinfo.tm_hour < 7);
-}
-
-const MochiGif* findByName(const char* name) {
-  for (int i = 0; i < kGifCount; i++) {
-    if (strcmp(kGifs[i].name, name) == 0) return &kGifs[i];
-  }
-  return nullptr;
-}
-
-// --- Random idle personality — Pogo does its own thing while awake ---
-const char* kQuirkNames[] = {"giggle", "sneeze", "surprised", "laughing", "happy", "wink"};
-const int kQuirkCount = sizeof(kQuirkNames) / sizeof(kQuirkNames[0]);
-unsigned long lastQuirkAt = 0;
-const unsigned long quirkCooldownMs = 45000;
-
-const MochiGif* pickQuirk() {
-  for (int i = 0; i < 5; i++) {
-    const MochiGif* g = findByName(kQuirkNames[random(kQuirkCount)]);
-    if (g) return g;
-  }
-  return nullptr;
 }
 
 // --- Touch handling ---
@@ -437,10 +524,14 @@ void onTouchEdge(bool down, unsigned long at) {
     sPlayLove = false;
     return; // no happiness for the launch tap itself
   }
+  if (sCardTakesTap) { sCardTap = true; return; }   // tap = "seen it"
+  if (claudeDismiss()) return;
   addHappiness(HAPPY_TAP_BOOST + streakBonus());
   recordPet();
   sPlayReaction = true;
 }
+
+bool touchActionPending() { return sPlayGame || sPlayLove || sPlayReaction; }
 
 void handleTouch() {
   TouchEdge edge;
@@ -472,10 +563,12 @@ void ensureWiFi() {
     WiFi.setSleep(false); // keep the radio awake so the web server stays snappy
     Serial.print("WiFi connected, IP: ");
     Serial.println(WiFi.localIP());
+    MDNS.end();
+    if (MDNS.begin("pogo")) MDNS.addService("http", "tcp", 80);
   }
 
   if (!sClockValid) {
-    configTime(gmtOffsetSec, daylightOffsetSec, ntpServer);
+    configTime(gmtOffsetSec, daylightOffsetSec, ntpServer, "time.google.com", "time.cloudflare.com");
     struct tm timeinfo;
     unsigned long t0 = millis();
     while (!getLocalTime(&timeinfo, 0) && millis() - t0 < 2500) delay(100);
@@ -488,9 +581,9 @@ void ensureWiFi() {
 
 // --- Web dashboard ---
 // Dashboard page is served from a FreeRTOS task pinned to core 0, so it stays
-// responsive while GIF playback blocks loop() on core 1. The task only reads
+// responsive while a screen blocks loop() on core 1. The task only reads
 // stats and pokes single-word state; it never touches the TFT, so no locking
-// is needed against playGif().
+// is needed against the drawing code.
 
 const char kWebPage[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <html lang="en">
@@ -595,9 +688,117 @@ void handleRemotePet() {
   server.send(200, "text/plain", "Pogo appreciates the remote pet.");
 }
 
+// The PC script calls POST /claude?s=working&id=<chat>&t=<ms>[&k=<kind>][&new=1].
+// GET /claude only reads. Every answer says what is on screen now.
+void handleClaude() {
+  if (server.method() == HTTP_POST) {
+    ClaudeState state;
+    String id = server.arg("id");
+    bool idOk = id.length() >= 1 && id.length() <= 12;
+    for (size_t i = 0; i < id.length(); i++) if (!isalnum((unsigned char)id[i])) idOk = false;
+    if (!idOk || !claudeParse(server.arg("s"), state)) {
+      server.send(400, "text/plain", "bad status");
+      return;
+    }
+    uint64_t stamp = strtoull(server.arg("t").c_str(), nullptr, 10);
+    if (!sClockValid && stamp > 1700000000000ULL && stamp < 4000000000000ULL) {
+      timeval tv = { (time_t)(stamp / 1000), 0 };   // the PC knows the time too
+      settimeofday(&tv, nullptr);
+    }
+    int kind = -1;
+    for (int i = 0; i <= KIND_DESIGN; i++) if (server.arg("k") == kKindNames[i]) kind = i;
+    claudeUpdate(id.c_str(), state, stamp,
+                 server.arg("new") == "1", kind);
+    if (server.arg("new") == "1") noteWork(stamp);
+  }
+  ClaudeView v = claudeView();
+  JsonDocument doc;
+  doc["show"] = claudeName(v.state);
+  char text[32] = "";
+  if (v.state != CL_IDLE) claudeText(v, millis(), text, sizeof(text));
+  doc["text"] = text;
+  JsonArray jobs = doc["jobs"].to<JsonArray>();
+  for (int i = 0; i < v.jobs; i++) jobs.add(claudeName(v.job[i].state));
+  JsonArray kinds = doc["kinds"].to<JsonArray>();
+  for (int i = 0; i < v.jobs; i++) kinds.add(v.job[i].state == CL_WORKING ? kKindNames[v.job[i].kind] : "");
+  JsonArray ids = doc["ids"].to<JsonArray>();
+  for (int i = 0; i < v.jobs; i++) ids.add(String(v.job[i].id));
+  doc["card"] = kCardNames[sCardNow];
+  if (server.method() == HTTP_POST) doc["usage"] = usageWanted();
+  doc["heap"] = ESP.getFreeHeap();
+  String out;
+  serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
+// /show?card=sleep (or video, limits, low, break, goal) shows a screen for 10 seconds.
+void handleShow() {
+  for (int i = 1; i < kCardCount; i++) {
+    if (server.arg("card") != kCardNames[i]) continue;
+    sCardAsked = i;
+    server.send(200, "text/plain", "ok");
+    return;
+  }
+  server.send(400, "text/plain", "card = sleep, video, limits, low, break or goal");
+}
+
+// GET /youtube: the numbers Pogo has now.
+void handleYoutube() {
+  JsonDocument doc;
+  JsonArray list = doc.to<JsonArray>();
+  YtVideo v;
+  for (int i = 0; ytGet(i, v); i++) {
+    JsonObject o = list.add<JsonObject>();
+    o["title"] = v.title;
+    o["views"] = v.views;
+    o["today"] = v.today;
+    o["goal"] = v.goal;
+  }
+  String out;
+  serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
+// POST /usage?h5=26&h5r=<unix time>&wk=65&wkr=<unix time>
+void handleUsage() {
+  if (server.method() == HTTP_POST) {
+    long h5 = server.hasArg("h5") ? server.arg("h5").toInt() : -1;
+    long wk = server.hasArg("wk") ? server.arg("wk").toInt() : -1;
+    if (h5 < 0 || h5 > 100 || wk < 0 || wk > 100) {
+      server.send(400, "text/plain", "bad usage");
+      return;
+    }
+    ClaudeUsage u = { true, (uint8_t)h5, (uint8_t)wk,
+                      (uint32_t)strtoul(server.arg("h5r").c_str(), nullptr, 10),
+                      (uint32_t)strtoul(server.arg("wkr").c_str(), nullptr, 10) };
+    usageSet(u);
+    usageSave(u);
+    sUsageGotAt = millis();
+  }
+  ClaudeUsage u = usageNow();
+  JsonDocument doc;
+  doc["known"] = u.known;
+  doc["h5"] = u.hours5;
+  doc["h5r"] = u.hours5Reset;
+  doc["wk"] = u.week;
+  doc["wkr"] = u.weekReset;
+  String out;
+  serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
 void webTask(void* arg) {
+  bool restored = false;
   for (;;) {
     server.handleClient();
+    // The internet time can arrive late, also while a Claude screen is open.
+    if (!sClockValid && time(nullptr) > 1700000000) sClockValid = true;
+    if (!restored && sClockValid) {
+      claudeRestore((uint64_t)time(nullptr) * 1000);
+      usageRestore();
+      restored = true;
+    }
+    if (restored) claudeSave();   // never overwrite the saved jobs before reading them
     delay(2);
   }
 }
@@ -606,8 +807,13 @@ void startWebServer() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/stats.json", HTTP_GET, handleStatsJSON);
   server.on("/pet", HTTP_POST, handleRemotePet);
+  server.on("/claude", HTTP_ANY, handleClaude);
+  server.on("/usage", HTTP_ANY, handleUsage);
+  server.on("/show", HTTP_ANY, handleShow);
+  server.on("/youtube", HTTP_GET, handleYoutube);
   server.begin();
-  xTaskCreatePinnedToCore(webTask, "web", 4096, NULL, 1, NULL, 0);
+  xTaskCreatePinnedToCore(webTask, "web", 6144, NULL, 1, NULL, 0);
+  xTaskCreatePinnedToCore(ytTask, "youtube", 10240, NULL, 1, NULL, 0);
 }
 
 void showIdentityCard();
@@ -632,7 +838,6 @@ void setup() {
   tft.setRotation(1);
   tft.fillScreen(TFT_BLACK);
   randomSeed(ESP.getEfuseMac());
-  gif.begin(BIG_ENDIAN_PIXELS);
 
   loadHappiness();
   loadStreak();
@@ -650,8 +855,9 @@ void showIdentityCard() {
                     timeinfo.tm_mon + 1 == PET_BIRTH_MONTH &&
                     timeinfo.tm_mday == PET_BIRTH_DAY;
 
-  tft.fillScreen(TFT_BLACK);
-  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  const uint16_t cream = tft.color565(240, 238, 230), ink = tft.color565(20, 20, 19);
+  tft.fillScreen(cream);
+  tft.setTextColor(ink, cream);
   tft.setTextDatum(MC_DATUM);
   tft.setTextFont(2);
 
@@ -659,20 +865,20 @@ void showIdentityCard() {
   tft.drawString(hi, tft.width() / 2, tft.height() / 2 - 14);
 
   if (isBirthday) {
-    tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+    tft.setTextColor(tft.color565(184, 84, 50), cream);
     tft.drawString("HAPPY BIRTHDAY!", tft.width() / 2, tft.height() / 2 + 12);
     Serial.printf("It's %s's birthday today!\n", PET_NAME);
   } else {
     char born[40];
     snprintf(born, sizeof(born), "Born %d/%d", PET_BIRTH_MONTH, PET_BIRTH_DAY);
-    tft.setTextColor(TFT_WHITE, TFT_BLACK);
+    tft.setTextColor(ink, cream);
     tft.drawString(born, tft.width() / 2, tft.height() / 2 + 12);
   }
 
   if (sPetStreak >= 2) {
     char st[32];
     snprintf(st, sizeof(st), "Streak: %d days", sPetStreak);
-    tft.setTextColor(TFT_WHITE, TFT_BLACK);
+    tft.setTextColor(ink, cream);
     tft.drawString(st, tft.width() / 2, tft.height() / 2 + 28);
   }
 
@@ -694,75 +900,16 @@ void loop() {
     ensureWiFi();
   }
 
-  const MochiGif* g = nullptr;
-
   if (sPlayGame) {
     sPlayGame = false;
     playGame();
   } else if (sPlayLove) {
     sPlayLove = false;
-    g = nextSequential(MOOD_LOVE);
+    showCard(CARD_LOVE, 5000, false);
   } else if (sPlayReaction) {
     sPlayReaction = false;
-    g = nextSequential(MOOD_REACTION);
-  } else {
-    // Sleep zone (22:00–7:00): yawn to fall asleep, then repeat sleepy only.
-    // Day: yawn to wake up, then full rotation through all animations.
-    bool sleepZone = isSleepZone();
-    if (sleepZone && !sWasSleepZone) {
-      g = findByName("yawn");
-      if (!g) g = findByName("sleepy");
-    } else if (!sleepZone && sWasSleepZone) {
-      g = findByName("yawn");
-      if (!g) g = nextSequentialAll();
-    } else if (sleepZone) {
-      g = findByName("sleepy");
-      if (!g) g = nextSequential(MOOD_SLEEPY);
-    } else {
-      // Weather-mood pet: Pogo "notices" an uncomfortable room for a moment.
-      EnvState env = computeEnv();
-      if (env != ENV_OK && env != ENV_DARK &&
-          now - lastSensorReactAt >= sensorReactCooldownMs) {
-        lastSensorReactAt = now;
-        switch (env) {
-          case ENV_HOT:
-            g = findByName("splash");
-            if (!g) g = findByName("rain");
-            break;
-          case ENV_COLD:
-            g = findByName("down");
-            if (!g) g = findByName("sick");
-            break;
-          case ENV_HUMID:
-            g = findByName("rain");
-            if (!g) g = findByName("splash");
-            break;
-          default: break;
-        }
-      }
-      if (!g) {
-        // Random idle personality: comfortable room, cooldown passed, roll dice.
-        if (env == ENV_OK && now - lastQuirkAt >= quirkCooldownMs) {
-          if (random(100) < 12) {
-            lastQuirkAt = now;
-            g = pickQuirk();
-          }
-        }
-      }
-      if (!g) {
-        if (env == ENV_DARK) {
-          // Lights off during the day: Pogo gets drowsy on and off.
-          g = (random(2) == 0) ? nextSequential(MOOD_SLEEPY) : nextSequentialAll();
-        } else {
-          g = nextSequentialAll();
-        }
-      }
-    }
-    sWasSleepZone = sleepZone;
+    showCard(CARD_PET, 3500, false);
+  } else if (!showDueCard() && !showClaude()) {
+    showQuietCard();
   }
-
-  if (!g) g = nextSequential(MOOD_DEFAULT);
-
-  playGif(g);
-  delay(20);
 }
