@@ -9,7 +9,6 @@
 #include <ArduinoJson.h>
 
 #include "touch_input.h"
-#include "dino_game.h"
 #include "claude_status.h"
 #include "youtube.h"
 #include "weather.h"
@@ -40,7 +39,6 @@ const int daylightOffsetSec = 0;              // Nepal has no DST
 const char* ntpServer = "pool.ntp.org";
 
 #include "day.h"
-#include "questions.h"
 
 // --- Identity ---
 const char* PET_NAME = "Pogo";
@@ -193,7 +191,7 @@ bool touchActionPending();
 bool isSleepZone();
 
 enum MascotColor : uint8_t { M_BG, M_ORANGE, M_DARK, M_GREY, M_LIGHT, M_YELLOW, M_GREEN, M_BLUE, M_RED, M_SIGN,
-                             M_TEXT, M_WHITE, M_BROWN, M_PALE };
+                             M_TEXT, M_WHITE, M_BROWN, M_PALE, M_BOX, M_GROUND };   // the last two: only weather and goal cards
 enum MascotEyes : uint8_t { EYES_OPEN, EYES_BLINK, EYES_HAPPY, EYES_CROSS, EYES_TIRED };
 
 // Draws in units of a 160 x 132 box, one box per job, scaled to fit the screen.
@@ -494,8 +492,6 @@ unsigned long pressStartAt = 0;
 bool longPressFired = false;
 int lastTouchRead = LOW;
 unsigned long lastTapReleaseAt = 0;
-bool sPlayGame = false;
-volatile bool sGameOn = false;
 int sTapCount = 0;
 
 void fireLongPress() {
@@ -527,11 +523,11 @@ void onTouchEdge(bool down, unsigned long at) {
   bool isDouble = lastTapReleaseAt != 0 && (at - lastTapReleaseAt) <= doubleTapMs;
   lastTapReleaseAt = at;
   if (isDouble) {
-    sTapCount++;                 // a third tap starts the focus timer, else the game
+    sTapCount++;                 // a third tap starts the focus timer
     if (sTapCount == 3) { sTapCount = 0; lastTapReleaseAt = 0; focusToggle(); return; }
     sPlayReaction = false;
     sPlayLove = false;
-    return; // no happiness for the launch tap itself
+    return;                      // two taps do nothing
   }
   sTapCount = 1;
   if (sCardTakesTap) { sCardTap = true; return; }   // tap = "seen it"
@@ -541,7 +537,7 @@ void onTouchEdge(bool down, unsigned long at) {
   sPlayReaction = true;
 }
 
-bool touchActionPending() { return sPlayGame || sPlayLove || sPlayReaction; }
+bool touchActionPending() { return sPlayLove || sPlayReaction; }
 
 void handleTouch() {
   TouchEdge edge;
@@ -549,11 +545,6 @@ void handleTouch() {
 
   // Catch up with the pin in case an edge was dropped.
   onTouchEdge(digitalRead(touchPin) == HIGH, millis());
-
-  if (sTapCount == 2 && lastTouchRead == LOW && millis() - lastTapReleaseAt > doubleTapMs) {
-    sTapCount = 0;
-    sPlayGame = true;
-  }
 
   if (lastTouchRead == HIGH && !longPressFired && millis() - pressStartAt >= longPressMs) {
     fireLongPress();
@@ -619,6 +610,9 @@ void handleStatsJSON() {
   doc["ldr"] = ldrSmoothed;
   doc["streak"] = sPetStreak;
   doc["clock"] = sClockValid;
+  doc["pc"] = pcOn();
+  if (sPcSeenAt) doc["pcAgo"] = pcQuietSeconds();   // seconds, left out when no sign came yet
+  doc["home"] = homeOn();
   doc["ts"] = haveTime ? (uint32_t)time(nullptr) : 0;
   doc["rssi"] = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : -127;
 
@@ -646,6 +640,7 @@ void handleClaude() {
       server.send(400, "text/plain", "bad status");
       return;
     }
+    pcSign();
     uint64_t stamp = strtoull(server.arg("t").c_str(), nullptr, 10);
     if (!sClockValid && stamp > 1700000000000ULL && stamp < 4000000000000ULL) {
       timeval tv = { (time_t)(stamp / 1000), 0 };   // the PC knows the time too
@@ -664,7 +659,6 @@ void handleClaude() {
   char text[32] = "";
   if (v.state != CL_IDLE) claudeText(v, millis(), text, sizeof(text));
   doc["text"] = text;
-  doc["game"] = (bool)sGameOn;
   JsonArray jobs = doc["jobs"].to<JsonArray>();
   for (int i = 0; i < v.jobs; i++) jobs.add(claudeName(v.job[i].state));
   JsonArray kinds = doc["kinds"].to<JsonArray>();
@@ -697,25 +691,17 @@ void answer(const String& text) {
   else server.send(200, "text/plain", text);
 }
 
-// /press?n=1, 2 or long: the web page's touch pad.
+// /press?n=1 or long: the web page's touch pad.
 void handlePress() {
   String n = server.arg("n");
-  if (sGameOn) {
-    if (n == "1") sWebTap = true;
-    server.send(200, "text/plain", n == "1" ? "Jump!" : "The game is running");
-    return;
-  }
   sDemoAt = n == "1" ? (uint32_t)sDemoAt : 0;
-  if (n == "2") {
-    sPlayGame = true;
-    server.send(200, "text/plain", "Dino game: use the Tap button to jump");
-  } else if (n == "long") {
+  if (n == "long") {
     addHappiness(HAPPY_LONGPRESS_BOOST);
     recordPet();
     sPlayLove = true;
     server.send(200, "text/plain", "Long press: hearts");
   } else if (n != "1") {
-    server.send(400, "text/plain", "n = 1, 2 or long");
+    server.send(400, "text/plain", "n = 1 or long");
   } else if (sCardTakesTap) {
     sCardTap = true;
     server.send(200, "text/plain", "Tap: screen closed");
@@ -767,10 +753,23 @@ void handleMore() {
   doc["sunDown"] = we.sunDown;
   doc["jobs"] = sAllJobs;
   doc["level"] = levelFor(sAllJobs);
-  doc["question"] = questionToday();
+  doc["weekJobs"] = weekNow().jobs;
+  doc["weekMinutes"] = weekNow().minutes;
   String out;
   serializeJson(doc, out);
   server.send(200, "application/json", out);
+}
+
+// POST /pc: the PC script says every minute that the PC is on.
+void handlePc() {
+  pcSign();
+  server.send(200, "text/plain", "ok");
+}
+
+// /home starts or stops a 4 minute test of Home mode.
+void handleHome() {
+  homeTestToggle();
+  answer(homeTesting() ? "Home mode test: 4 minutes" : "Home mode test stopped");
 }
 
 // /focus starts or stops the focus timer.
@@ -868,6 +867,8 @@ void startWebServer() {
   server.on("/usage", HTTP_ANY, handleUsage);
   server.on("/show", HTTP_ANY, handleShow);
   server.on("/focus", HTTP_ANY, handleFocus);
+  server.on("/pc", HTTP_POST, handlePc);
+  server.on("/home", HTTP_ANY, handleHome);
   server.on("/more.json", HTTP_GET, handleMore);
   server.on("/clear", HTTP_ANY, handleClear);
   server.on("/press", HTTP_POST, handlePress);
@@ -906,6 +907,7 @@ void setup() {
   loadStreak();
   dayLoad();
   channelLoad();
+  ytLoad();
   onceLoad();
   countLoad();
   ensureWiFi();
@@ -967,12 +969,7 @@ void loop() {
     ensureWiFi();
   }
 
-  if (sPlayGame) {
-    sPlayGame = false;
-    sGameOn = true;
-    playGame();
-    sGameOn = false;
-  } else if (sPlayLove) {
+  if (sPlayLove) {
     sPlayLove = false;
     showCard(CARD_LOVE, 5000, false);
   } else if (sPlayReaction) {

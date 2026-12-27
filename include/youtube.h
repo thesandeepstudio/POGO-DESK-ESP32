@@ -43,6 +43,43 @@ static uint32_t ytNextGoal(uint32_t views) {
   return (views / 100000 + 1) * 100000;
 }
 
+// The last real numbers, so the screens are not empty after a restart while the feed fails.
+struct YtTotals { uint32_t views, likes; };
+static YtTotals sYtKept = {};
+static volatile bool sYtKnown = false;   // views and likes are real, now or from before
+
+static void ytLoad() {
+  Preferences p;
+  if (!p.begin("yt", true)) return;
+  if (p.getBytesLength("totals") == sizeof(sYtKept)) p.getBytes("totals", &sYtKept, sizeof(sYtKept));
+  if (p.getBytesLength("week") == sizeof(sYtWeek)) p.getBytes("week", &sYtWeek, sizeof(sYtWeek));
+  if (!sYtKept.views) {                  // the first time: the last views of every video
+    static YtSaved videos[YT_TRACK];
+    size_t kept = p.getBytesLength("v1");
+    if (kept && kept <= sizeof(videos) && kept % sizeof(YtSaved) == 0) p.getBytes("v1", videos, kept);
+    for (const YtSaved& v : videos) sYtViews = sYtViews + v.last;
+    p.end();
+    return;
+  }
+  p.end();
+  sYtKnown = true;
+  sYtViews = sYtKept.views;
+  sYtLikes = sYtKept.likes;
+}
+
+// Only when they changed, and at most once an hour.
+static void ytKeep(uint32_t views, uint32_t likes) {
+  static uint32_t keptAt = 0;
+  if (!views || (views == sYtKept.views && likes == sYtKept.likes)) return;
+  if (keptAt && millis() - keptAt < 3600000UL) return;
+  keptAt = max<uint32_t>(millis(), 1);
+  sYtKept = { views, likes };
+  Preferences p;
+  p.begin("yt", false);
+  p.putBytes("totals", &sYtKept, sizeof(sYtKept));
+  p.end();
+}
+
 static String ytBetween(const String& s, const char* a, const char* b) {
   int i = s.indexOf(a);
   if (i < 0) return "";
@@ -145,8 +182,12 @@ static bool ytFetch() {
   prefs.end();
   if (!n) return false;
   sYtYesterday = yesterday;
-  sYtViews = allViews;
-  sYtLikes = allLikes;
+  if (allViews) {
+    sYtViews = allViews;
+    sYtLikes = allLikes;
+    sYtKnown = true;
+    ytKeep(allViews, allLikes);
+  }
   portENTER_CRITICAL(&sYtMux);
   memcpy(sYt, fresh, sizeof(sYt));
   sYtCount = min(n, YT_VIDEOS);
@@ -169,6 +210,12 @@ static YtWeek ytWeekNow() {
   portENTER_CRITICAL(&sYtMux);
   YtWeek w = sYtWeek;
   portEXIT_CRITICAL(&sYtMux);
+  uint32_t day = (time(nullptr) + 5 * 3600 + 45 * 60) / 86400;   // saved numbers can be from an older day
+  if (w.day && day > w.day && day > 19000) {
+    uint32_t moved = min<uint32_t>(day - w.day, 7);
+    for (uint32_t i = 0; i < 7; i++) w.gain[i] = i + moved < 7 ? w.gain[i + moved] : -1;
+    w.day = day;
+  }
   return w;
 }
 

@@ -13,6 +13,12 @@ struct DayStats { uint32_t day, jobs, minutes, longest; };
 static DayStats sDay = {};
 static uint64_t sDayRest = 0;            // ms not yet counted as a full minute
 
+// --- This week, from Sunday: the garden and the building site ---
+struct WeekStats { uint32_t week, jobs, minutes; };
+static WeekStats sWeek = {};
+constexpr uint32_t weekOf(uint32_t day) { return (day + 4) / 7; }      // day 0 was a Thursday
+static_assert(weekOf(2) + 1 == weekOf(3) && weekOf(3) == weekOf(9) && weekOf(9) + 1 == weekOf(10), "Sunday");
+
 // --- Pogo's level: grows with every finished Claude job ---
 // Level 2 needs 10 jobs, level 3 needs 20 more, level 4 needs 30 more ...
 constexpr uint32_t levelStart(uint32_t level) { return 5 * level * (level - 1); }
@@ -29,6 +35,8 @@ static void dayLoad() {
   if (!p.begin("day", true)) return;
   if (p.getBytesLength("today") == sizeof(sDay)) p.getBytes("today", &sDay, sizeof(sDay));
   sAllJobs = p.getULong("jobs", sDay.jobs);
+  if (p.getBytesLength("weekly") == sizeof(sWeek)) p.getBytes("weekly", &sWeek, sizeof(sWeek));
+  else if (sDay.day) sWeek = { weekOf(sDay.day), sDay.jobs, sDay.minutes };   // the first time
   p.end();
 }
 
@@ -41,13 +49,23 @@ static void dayAdd(uint32_t jobs, uint64_t workMs, uint32_t streakMinutes) {
   sAllJobs += jobs;
   sDayRest += workMs;
   sDay.minutes += sDayRest / 60000;
+  if (sWeek.week != weekOf(today)) sWeek = { weekOf(today), 0, 0 };
+  sWeek.jobs += jobs;
+  sWeek.minutes += sDayRest / 60000;
   sDayRest %= 60000;
   if (streakMinutes > sDay.longest) sDay.longest = streakMinutes;
   Preferences p;
   p.begin("day", false);
   p.putBytes("today", &sDay, sizeof(sDay));
+  p.putBytes("weekly", &sWeek, sizeof(sWeek));
   if (jobs) p.putULong("jobs", sAllJobs);
   p.end();
+}
+
+static WeekStats weekNow() {
+  WeekStats w = sWeek;
+  if (w.week != weekOf(dayNumber())) w = {};
+  return w;
 }
 
 static DayStats dayNow() {
@@ -59,12 +77,17 @@ static DayStats dayNow() {
 // --- Things that come once a day: good morning and your day ---
 static uint32_t sMorningDay = 0, sEveningDay = 0;
 static bool sOnceLoaded = false;
+static uint32_t sNewYearDay = 0;       // the day the New Year party was shown
+static uint32_t sUmbrellaDay = 0, sSunsetDay = 0;
 
 static void onceLoad() {
   Preferences p;
   if (p.begin("day", true)) {
     sMorningDay = p.getULong("morning", 0);
     sEveningDay = p.getULong("evening", 0);
+    sNewYearDay = p.getULong("newyear", 0);
+    sUmbrellaDay = p.getULong("umbrella", 0);
+    sSunsetDay = p.getULong("sunset", 0);
     p.end();
   }
   sOnceLoaded = true;
@@ -75,6 +98,31 @@ static void onceDone(bool morning) {
   Preferences p;
   p.begin("day", false);
   p.putULong(morning ? "morning" : "evening", dayNumber());
+  p.end();
+}
+
+// Shown today: remember it, also over a restart.
+static void dayDone(const char* key, uint32_t& day) {
+  day = dayNumber();
+  Preferences p;
+  p.begin("day", false);
+  p.putULong(key, day);
+  p.end();
+}
+
+static bool isNewYear() {
+  if (!dayNumber()) return false;
+  time_t t = time(nullptr);
+  struct tm ti;
+  localtime_r(&t, &ti);
+  return ti.tm_yday == 0;
+}
+
+static void newYearDone() {
+  sNewYearDay = dayNumber();
+  Preferences p;
+  p.begin("day", false);
+  p.putULong("newyear", sNewYearDay);
   p.end();
 }
 

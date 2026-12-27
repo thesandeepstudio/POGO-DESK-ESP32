@@ -4,15 +4,28 @@
 
 enum Card : uint8_t { CARD_NONE, CARD_SLEEP, CARD_CHANNEL, CARD_LIMITS, CARD_LOW, CARD_BREAK, CARD_GOAL, CARD_PET, CARD_LOVE,
                       CARD_WEATHER, CARD_MORNING, CARD_FOCUS, CARD_DAY, CARD_COLD, CARD_HOT, CARD_COUNT,
-                      CARD_SUBS, CARD_SUBSPARTY, CARD_QUESTION, CARD_SUN, CARD_LEVEL, CARD_LEVELUP };
+                      CARD_SUBS, CARD_SUBSPARTY, CARD_SUN, CARD_LEVEL, CARD_LEVELUP, CARD_NEWYEAR,
+                      CARD_EVENING, CARD_DREAMS, CARD_FIREFLIES, CARD_DAWN, CARD_LATE,   // night.h
+                      CARD_PCBACK, CARD_PCGONE,
+                      CARD_LIMITFULL, CARD_NEWSUB, CARD_UMBRELLA, CARD_NOWIFI, CARD_SUNSET,   // moments.h
+                      CARD_TEA, CARD_PLANT, CARD_MOMO, CARD_BUTTERFLY, CARD_MUSIC, CARD_BOOK,   // day_scenes.h
+                      CARD_FUNNY, CARD_GARDEN, CARD_FISH, CARD_BUILDING, CARD_COUNTER, CARD_STADIUM,
+                      CARD_TREE, CARD_CAT, CARD_MOON, CARD_BIRD };   // ideas.h
 const char* const kCardNames[] = {"none", "sleep", "channel", "limits", "low", "break", "goal", "pet", "love",
                                   "weather", "morning", "focus", "day", "cold", "hot", "countdown",
-                                  "subs", "subsparty", "question", "sun", "level", "levelup"};
-const int kCardCount = 22;
+                                  "subs", "subsparty", "sun", "level", "levelup", "newyear",
+                                  "evening", "dreams", "fireflies", "dawn", "late",
+                                  "pcback", "pcgone",
+                                  "limitfull", "newsub", "umbrella", "nowifi", "sunset",
+                                  "tea", "plant", "momo", "butterfly", "music", "book",
+                                  "funny", "garden", "fish", "building", "counter", "stadium",
+                                  "tree", "cat", "moon", "bird"};
+const int kCardCount = sizeof(kCardNames) / sizeof(kCardNames[0]);
 
 volatile uint8_t sCardAsked = CARD_NONE;   // /show?card=... asks for one
 volatile uint8_t sCardNow = CARD_NONE;     // on screen now, for the web page
 bool sCardTap = false, sCardTakesTap = false;
+bool sCardTest = false;                    // asked with /show: example time and numbers
 
 // --- Break reminder: counts from the messages you send to Claude ---
 const uint64_t BREAK_AFTER_MS = 90ULL * 60000ULL;
@@ -20,7 +33,10 @@ const uint64_t BREAK_GAP_MS = 25ULL * 60000ULL;   // a pause this long is a brea
 static uint64_t sWorkStart = 0, sWorkLast = 0;
 static volatile uint32_t sBreakMinutes = 0;       // not 0 = a reminder is due
 
+extern volatile uint32_t sMessageAt;              // in night.h
+
 void noteWork(uint64_t stamp) {
+  sMessageAt = max<uint32_t>(millis(), 1);
   if (stamp <= sWorkLast) return;
   static uint64_t streakStart = 0;
   if (stamp - sWorkLast > BREAK_GAP_MS) sWorkStart = streakStart = stamp;
@@ -54,6 +70,9 @@ Card roomCard() {
   return CARD_NONE;
 }
 
+bool lateDue();     // in night.h
+bool limitFullDue(), umbrellaDue(), sunsetDue(), wifiGone();   // in moments.h
+
 int hourNow() {
   struct tm ti;
   return sClockValid && getLocalTime(&ti, 0) ? ti.tm_hour : -1;
@@ -61,21 +80,31 @@ int hourNow() {
 
 // A card that should come up by itself, also while Claude works.
 Card cardDue() {
+  bool limitFull = limitFullDue(), noWifi = wifiGone();     // these two keep watching all the time
   if (sCardAsked != CARD_NONE) return (Card)sCardAsked;
   if (demoOn()) return CARD_NONE;
   if (claudeView().state == CL_WAITING) return CARD_NONE;   // that is more important
   if (sFocusOn) return CARD_NONE;
+  if (pcJustBack() && !isSleepZone()) return CARD_PCBACK;
+  if (pcJustGone() && !isSleepZone()) return CARD_PCGONE;
+  if (isNewYear() && sNewYearDay != dayNumber()) return CARD_NEWYEAR;   // from midnight
   LowLimit l = lowLimit();
-  if (l.low && lowKey(l) != sLowWarned) return CARD_LOW;
+  if (!homeOn() && l.low && lowKey(l) != sLowWarned) return CARD_LOW;
   if (sBreakMinutes) return CARD_BREAK;
+  if (lateDue()) return CARD_LATE;
   int hour = hourNow();
   if (hour >= 7 && hour < 22) {
     if (sYtParty >= 0) return CARD_GOAL;
     if (sSubsParty) return CARD_SUBSPARTY;
     if (sLevelUp) return CARD_LEVELUP;
+    if (sunsetDue()) return CARD_SUNSET;
+    if (sSubsNew) return CARD_NEWSUB;
+    if (limitFull) return CARD_LIMITFULL;
+    if (umbrellaDue()) return CARD_UMBRELLA;
     if (hour < 11 && sMorningDay != dayNumber() && claudeView().state == CL_IDLE) return CARD_MORNING;
     if (hour == 21 && sEveningDay != dayNumber() && claudeView().state == CL_IDLE) return CARD_DAY;
-    return roomCard();
+    Card room = roomCard();
+    return room == CARD_NONE && noWifi ? CARD_NOWIFI : room;
   }
   return CARD_NONE;
 }
@@ -268,42 +297,65 @@ void drawSun(TFT_eSprite& c, int x, int y, int s, uint32_t t) {
   for (int i = 0; i < 4; i++) c.fillRect(x + (i & 1 ? d : -d) - 2, y + (i & 2 ? d : -d) - 2, 5, 5, M_YELLOW);
 }
 
+// The clock on the weather and goal cards: white in a dark box.
+void cardClock(TFT_eSprite& c) {
+  struct tm ti;
+  if (!sClockValid || !getLocalTime(&ti, 0)) return;
+  char b[8];
+  strftime(b, sizeof(b), "%H:%M", &ti);
+  c.fillRoundRect(214, 8, 58, 26, 8, M_BOX);
+  cardText(c, b, 243, 21, &FreeSansBold9pt7b, MC_DATUM, M_WHITE);
+}
+
+// Text with a degree sign, centered. The fonts have no degree sign, so it is a ring.
+void cardDegrees(TFT_eSprite& c, const char* s, int x, int y, const GFXfont* f, uint8_t color, uint8_t under) {
+  c.setFreeFont(f);
+  int h = c.fontHeight(), r = 1 + h / 12, w = c.textWidth(s);
+  int left = x - (w + 2 + 2 * r) / 2;
+  cardText(c, s, left, y, f, ML_DATUM, color);
+  c.fillCircle(left + w + 2 + r, y - h * 3 / 10 + r, r, color);
+  c.fillCircle(left + w + 2 + r, y - h * 3 / 10 + r, r - 2, under);
+}
+
 void drawWeatherCard(TFT_eSprite& c, uint32_t t) {
   Weather w = weatherNow();
-  if (!w.known) { cardTop(c, WEATHER_PLACE); cardText(c, "No weather yet", 140, 120, &FreeSansBold9pt7b); return; }
-  bool wet = weatherWet(w.code);
-  if (wet) for (int i = 0; i < 16; i++) c.fillRect((i * 37) % 130 + 4, 30 + (t / 6 + i * 53) % 122, 3, 9, M_BLUE);
-  else if (weatherSunny(w.code)) drawSun(c, 36, 58, 11, t);
-  else { c.fillRect(20, 52, 44, 14, M_GREY); c.fillRect(30, 44, 24, 10, M_GREY); }
-  cardTop(c, WEATHER_PLACE);
-  MascotEyes eyes = wet ? (t % 3400 < 140 ? EYES_BLINK : EYES_OPEN) : EYES_HAPPY;
-  JobBox m = { c, 12, 60, 46 };
-  drawMascot(m, 16, 46, 0, wet ? -22 : (t / 250) % 2 ? -22 : -12, M_ORANGE, eyes);
-  if (wet) {
-    m.rect(133, 6, 4, 56, M_DARK);
-    m.rect(66, -2, 100, 12, M_RED); m.rect(80, -14, 72, 12, M_RED); m.rect(100, -22, 32, 8, M_RED);
-  }
-  char b[32];
-  snprintf(b, sizeof(b), "%d C", w.now);
-  cardText(c, b, 270, 66, &FreeSansBold24pt7b, MR_DATUM);
-  cardText(c, weatherWord(w.code), 270, 100, &FreeSansBold9pt7b, MR_DATUM);
-  snprintf(b, sizeof(b), "low %d   high %d", w.low[0], w.high[0]);
-  cardText(c, b, 270, 122, nullptr, MR_DATUM);
-  for (int i = 1; i < 4; i++) {
-    int x = 50 + (i - 1) * 90;
-    time_t at = time(nullptr) + i * 86400;
-    struct tm ti;
-    localtime_r(&at, &ti);
-    strftime(b, sizeof(b), "%a", &ti);
-    cardText(c, b, x, 172, nullptr);
-    if (weatherSunny(w.dayCode[i])) drawSun(c, x - 16, 204, 7, t);
-    else {
-      c.fillRect(x - 28, 198, 24, 10, M_GREY); c.fillRect(x - 23, 193, 14, 6, M_GREY);
-      if (weatherWet(w.dayCode[i])) { c.fillRect(x - 24, 211, 3, 6, M_BLUE); c.fillRect(x - 14, 211, 3, 6, M_BLUE); }
+  bool night = isSleepZone(), sunny = weatherSunny(w.code);
+  if (w.known && sunny) {
+    c.fillCircle(70, 95, 26, M_YELLOW);
+    float turn = (t % 2000) * (PI / 4) / 2000;           // 8 rays look the same after 1/8 turn
+    for (int i = 0; i < 8 && !night; i++) {              // at night it is the moon: no rays
+      float x = cosf(turn + i * PI / 4), y = sinf(turn + i * PI / 4);
+      auto px = [&](int r, int side) { return (int)roundf(70 + x * r - y * side); };
+      auto py = [&](int r, int side) { return (int)roundf(95 + y * r + x * side); };
+      c.fillTriangle(px(32, -2), py(32, -2), px(32, 2), py(32, 2), px(40, -2), py(40, -2), M_YELLOW);
+      c.fillTriangle(px(40, -2), py(40, -2), px(40, 2), py(40, 2), px(32, 2), py(32, 2), M_YELLOW);
     }
-    snprintf(b, sizeof(b), "%d", w.high[i]);
-    cardText(c, b, x + 14, 204, &FreeSansBold9pt7b);
+  } else if (w.known) {
+    c.fillEllipse(70, 102, 38, 16, M_GREY);
+    c.fillEllipse(54, 90, 20, 16, M_GREY);
+    c.fillEllipse(82, 86, 24, 20, M_GREY);
   }
+  if (w.known && weatherWet(w.code))
+    for (int i = 0; i < 18; i++) c.fillRect((i * 37 + 11) % 276, 34 + (t / 6 + i * 53) % 166, 3, 9, M_BLUE);
+  for (int i = 0; i < 2; i++) {                          // 12 pixels a second
+    int x = (int)((t / 83 + i * 170) % 360) - 50;
+    c.fillEllipse(x, 172 - i * 22, 30, 11, M_LIGHT);
+    c.fillEllipse(x + 16, 164 - i * 22, 18, 13, M_LIGHT);
+  }
+  c.fillRect(0, 200, 280, 40, M_GROUND);
+  JobBox m = { c, 16, 160, 36 };                         // 72 wide, feet at 205
+  drawMascot(m, 0, 0, 0, (t / 250) % 2 ? -22 : -12, M_ORANGE, EYES_HAPPY);
+  cardText(c, "Weather", 10, 21, &FreeSansBold9pt7b, ML_DATUM);
+  cardClock(c);
+  if (!w.known) { cardText(c, "No weather yet", 195, 90, &FreeSansBold9pt7b); return; }
+  char b[24];
+  snprintf(b, sizeof(b), "%d", w.now);
+  cardDegrees(c, b, 195, 90, &FreeSansBold24pt7b, M_TEXT, M_BG);
+  cardText(c, night && sunny ? "Clear" : weatherWord(w.code), 195, 135, &FreeSansBold12pt7b);
+  // The coldest time is before sunrise: tomorrow's low, or today's when it is still early.
+  int hour = hourNow();
+  snprintf(b, sizeof(b), "Tonight %d", w.low[hour >= 0 && hour < 7 ? 0 : 1]);
+  cardDegrees(c, b, 195, 220, &FreeSansBold12pt7b, M_WHITE, M_GROUND);
 }
 
 void drawMorningCard(TFT_eSprite& c, uint32_t t) {
@@ -471,56 +523,59 @@ void drawChannelCard(TFT_eSprite& c, uint32_t t) {
   cardText(c, b, 140, 212, nullptr);
 }
 
-// The mascot walks from 0 to the next subscriber goal.
-void drawSubsCard(TFT_eSprite& c, uint32_t t, bool party) {
-  uint32_t subs = sChannel.subs, goal = sChannel.goal ? sChannel.goal : 10;
-  if (party) subs = goal = sSubsPartyGoal ? (uint32_t)sSubsPartyGoal : goal;
-  if (party) drawConfetti(c, t);
+// Ten stairs to the next subscriber goal, the mascot stands on the last one reached.
+void drawSubsCard(TFT_eSprite& c, uint32_t t) {
+  uint32_t goal = sChannel.goal ? sChannel.goal : 10, subs = min(sChannel.subs, goal);
+  int reached = subs * 10 / goal;
+  c.fillRect(0, 205, 280, 35, M_GROUND);
+  for (int i = 0; i < 10; i++) c.fillRect(20 + i * 24, 176 - i * 11, 24, 29 + i * 11, i < reached ? M_GREEN : M_LIGHT);
+  c.fillRect(248, 42, 3, 35, M_TEXT);
+  for (int i = 0; i < 12; i++) c.fillRect(251 + i * 2, 43 + (int)roundf(sinf((t % 1257) / 200.0f - i * 0.5f) * 2), 2, 16, M_RED);
+  int step = max(reached - 1, 0);
+  JobBox m = { c, 8 + step * 24, 146 - step * 11 - (int)(fabsf(sinf(t / 200.0f)) * 6), 24 };   // 48 wide
+  drawMascot(m, 0, 0, -14, -14, M_ORANGE, EYES_HAPPY);
+  cardText(c, "Next goal", 10, 21, &FreeSansBold9pt7b, ML_DATUM);
+  cardClock(c);
+
+  char b[48], have[16], want[16];
+  auto shortNumber = [](uint32_t v, char* out, size_t n) {      // 10K, not 10.0K
+    cardShort(v, out, n);
+    char* zero = strstr(out, ".0");
+    if (zero) memmove(zero, zero + 2, strlen(zero + 2) + 1);
+  };
+  shortNumber(subs, have, sizeof(have));
+  shortNumber(goal, want, sizeof(want));
+  snprintf(b, sizeof(b), "%s of %s", have, want);
+  // The biggest font that stays left of the high stairs. Higher up when the mascot comes near.
+  const GFXfont* f = &FreeSansBold9pt7b;
+  for (const GFXfont* big : {&FreeSansBold24pt7b, &FreeSansBold18pt7b, &FreeSansBold12pt7b}) {
+    c.setFreeFont(big);
+    if (c.textWidth(b) <= 160) { f = big; break; }
+  }
+  cardText(c, b, 88, step < 5 ? 72 : 53, f);
+  cardNumber(goal - subs, have, sizeof(have));
+  snprintf(b, sizeof(b), "%s more to go", have);
+  cardText(c, b, 140, 222, &FreeSansBold12pt7b);
+}
+
+void drawSubsParty(TFT_eSprite& c, uint32_t t) {
+  uint32_t goal = sSubsPartyGoal ? (uint32_t)sSubsPartyGoal : sChannel.goal ? sChannel.goal : 10;
+  drawConfetti(c, t);
   char b[48], n[16];
   cardShort(goal, n, sizeof(n));
-  snprintf(b, sizeof(b), party ? "%s subscribers!" : "Road to %s subscribers", n);
+  snprintf(b, sizeof(b), "%s subscribers!", n);
   cardTop(c, b);
-  int done = 240 * min(subs, goal) / goal;
-  c.fillRect(20, 140, 240, 10, M_LIGHT);
-  c.fillRect(20, 140, done, 10, M_GREEN);
-  for (int i = 0; i <= 10; i++) c.fillRect(19 + i * 24, 136, 3, 18, i * 24 <= done ? M_GREEN : M_GREY);
+  c.fillRect(20, 140, 240, 10, M_GREEN);
+  for (int i = 0; i <= 10; i++) c.fillRect(19 + i * 24, 136, 3, 18, M_GREEN);
   c.fillRect(258, 78, 3, 62, M_TEXT);                    // the flag
   c.fillRect(228, 78, 30, 20, (t / 400) % 2 ? M_RED : M_YELLOW);
-  JobBox m = { c, constrain(20 + done - 32, 4, 190), 88 - (int)(fabsf(sinf(t / 200.0f)) * (party ? 16 : 6)), 32 };
-  drawMascot(m, 0, 24, party ? -26 : -14, party ? -26 : -14, M_ORANGE, EYES_HAPPY);
-  cardShort(subs, n, sizeof(n));
-  cardText(c, n, party ? 140 : done < 110 ? 150 : 60, 62, &FreeSansBold24pt7b);
-  uint32_t left = goal - min(subs, goal);
-  if (party) strlcpy(b, "You did it!", sizeof(b));
-  else { cardNumber(left, n, sizeof(n)); snprintf(b, sizeof(b), "%s more to go", n); }
-  cardText(c, b, 140, 182, &FreeSansBold12pt7b);
+  JobBox m = { c, 190, 88 - (int)(fabsf(sinf(t / 200.0f)) * 16), 32 };
+  drawMascot(m, 0, 24, -26, -26, M_ORANGE, EYES_HAPPY);
+  cardText(c, n, 140, 62, &FreeSansBold24pt7b);
+  cardText(c, "You did it!", 140, 182, &FreeSansBold12pt7b);
   cardShort(sYtViews, n, sizeof(n));
   snprintf(b, sizeof(b), "%s views from %lu videos", n, (unsigned long)sChannel.videos);
   cardText(c, b, 140, 212, nullptr);
-}
-
-void drawQuestionCard(TFT_eSprite& c, uint32_t t) {
-  cardTop(c, "But why?");
-  JobBox m = { c, 8, 62, 42 };
-  drawMascot(m, 0, 24, 0, -26, M_ORANGE, t % 3400 < 140 ? EYES_BLINK : EYES_OPEN, 4);
-  cardText(c, "?", 104, 58 - (int)(fabsf(sinf(t / 400.0f)) * 5), &FreeSansBold24pt7b, MC_DATUM, M_BLUE);
-  c.fillRect(120, 40, 152, 112, M_WHITE);
-  c.fillRect(110, 98, 12, 10, M_WHITE);
-  // The question in up to 4 lines, centered in the bubble.
-  c.setFreeFont(&FreeSansBold9pt7b);
-  String rest = questionToday(), line[4];
-  int n = 0;
-  while (rest.length() && n < 4) {
-    String now = rest;
-    while (c.textWidth(now) > 142 && now.lastIndexOf(' ') > 0) now = now.substring(0, now.lastIndexOf(' '));
-    rest = rest.substring(now.length());
-    rest.trim();
-    line[n++] = now;
-  }
-  for (int i = 0; i < n; i++) cardText(c, line[i].c_str(), 196, 96 - (n - 1) * 12 + i * 24, &FreeSansBold9pt7b, MC_DATUM, M_DARK);
-  cardText(c, "an idea for your next video", 140, 180, nullptr);
-  c.fillRect(40, 198, 200, 2, M_LIGHT);
-  cardText(c, "a new question every day", 140, 216, nullptr);
 }
 
 int minuteNow() {
@@ -596,6 +651,82 @@ void drawLevelCard(TFT_eSprite& c, uint32_t t, bool up) {
   cardText(c, b, 140, 220, nullptr);
 }
 
+void drawNewYearCard(TFT_eSprite& c, uint32_t t) {
+  drawConfetti(c, t);
+  int hop = (int)(fabsf(sinf(t / 260.0f)) * 6);
+  JobBox m = { c, 60, 44, 62 };
+  drawMascot(m, 16, 40 - hop, -20, -20, M_ORANGE, EYES_HAPPY);
+  m.rect(62, 14 - hop, 36, 28, M_YELLOW);        // party hat
+  m.rect(70, 0 - hop, 20, 16, M_RED);
+  m.rect(62, 24 - hop, 36, 5, M_BLUE);
+  time_t now = time(nullptr);
+  struct tm ti;
+  localtime_r(&now, &ti);
+  char b[8];
+  snprintf(b, sizeof(b), "%d", ti.tm_year + 1900 + (ti.tm_yday ? 1 : 0));
+  cardText(c, "Happy New Year", 140, 176, &FreeSansBold12pt7b);
+  cardText(c, b, 140, 212, &FreeSansBold24pt7b);
+}
+
+// Hide and seek around the monitor: the PC is back, the PC is gone. One run of 6 seconds.
+const uint32_t PC_CARD_MS = 6000;
+
+// The mascot peeks out on one side for a moment, sliding out and in for 250 ms each.
+void pcPeek(TFT_eSprite& c, uint32_t e, uint32_t from, uint32_t to, bool left) {
+  if (e <= from || e >= to) return;
+  float out = min(1.0f, min(e - from, to - e) / 250.0f);
+  JobBox m = { c, left ? 48 - (int)(out * 52) : 130 + (int)(out * 54), 96, 51 };
+  drawMascot(m, 0, 0, 0, 0, M_ORANGE, EYES_OPEN, left ? -6 : 6);
+}
+
+// The mascot behind the top edge, up = 0 (hidden) to 1.
+void pcTop(TFT_eSprite& c, float up, int armL, int armR, MascotEyes eyes) {
+  JobBox m = { c, 76, 78 - (int)(constrain(up, 0.0f, 1.0f) * 50), 64 };
+  drawMascot(m, 0, 0, armL, armR, M_ORANGE, eyes);
+}
+
+// Drawn after the mascot, so it hides the rest of it. No text = the screen is off.
+void pcMonitor(TFT_eSprite& c, const char* text, int bar, const char* below) {
+  c.fillRect(50, 78, 180, 104, M_DARK);
+  c.fillRect(58, 86, 164, 88, text ? M_WHITE : M_GREY);
+  c.fillRect(126, 182, 28, 14, M_DARK);
+  c.fillRect(96, 196, 88, 8, M_DARK);
+  if (text) {
+    cardText(c, text, 140, 118, &FreeSansBold12pt7b, MC_DATUM, M_DARK);
+    c.fillRect(88, 142, 104, 10, M_LIGHT);
+    c.fillRect(88, 142, bar, 10, M_GREEN);
+  }
+  cardText(c, below, 140, 222, &FreeSansBold12pt7b, MC_DATUM, M_DARK);
+}
+
+int pcWave(uint32_t e) { return (e / 180) % 2 ? -32 : -20; }
+
+void drawPcBackCard(TFT_eSprite& c, uint32_t e) {
+  pcPeek(c, e, 200, 1300, true);
+  pcPeek(c, e, 1400, 2500, false);
+  if (e >= 2950) pcTop(c, 1, 0, pcWave(e), EYES_HAPPY);
+  else if (e >= 2700) pcTop(c, (e - 2700) / 250.0f, 0, 0, EYES_OPEN);
+  int bar = e < 2700 ? 0 : 104 * min<uint32_t>(e - 2700, 2400) / 2400;
+  pcMonitor(c, e < 3000 ? "..." : "Found you!", bar, "Your PC is on");
+}
+
+void drawPcGoneCard(TFT_eSprite& c, uint32_t e) {
+  bool on = e < 1600;
+  if (!on) c.fillSprite(M_PALE);
+  if (on) pcTop(c, 1, 0, pcWave(e), EYES_HAPPY);
+  else if (e < 2000) pcTop(c, (2000 - e) / 400.0f, 10, 10, EYES_OPEN);
+  else if (e >= 4500) pcTop(c, (e - 4500) / 250.0f, 10, 10, EYES_OPEN);
+  pcPeek(c, e, 2200, 3200, true);
+  pcPeek(c, e, 3300, 4300, false);
+  pcMonitor(c, on ? "Bye!" : nullptr, on ? 104 * (1600 - e) / 1600 : 0,
+            on ? "See you soon" : e < 4600 ? "Where is it?" : "Your PC is off");
+}
+
+#include "night.h"
+#include "day_scenes.h"
+#include "moments.h"
+#include "ideas.h"
+
 void showCard(Card card, uint32_t howLong, bool urgent) {
   TFT_eSprite c(&tft);
   c.setColorDepth(4);
@@ -609,11 +740,9 @@ void showCard(Card card, uint32_t howLong, bool urgent) {
   else if (card == CARD_BREAK) bg = rgb(207, 224, 240);
   else if (card == CARD_GOAL || card == CARD_SUBSPARTY) bg = rgb(207, 227, 191);
   else if (card == CARD_PET || card == CARD_LOVE) bg = rgb(250, 221, 216);
-  else if (card == CARD_WEATHER) bg = rgb(214, 227, 236);
-  else if (card == CARD_MORNING) bg = rgb(251, 233, 192);
+  else if (card == CARD_MORNING || card == CARD_NEWYEAR) bg = rgb(251, 233, 192);
   else if (card == CARD_COLD) bg = rgb(211, 228, 243);
   else if (card == CARD_HOT) bg = rgb(246, 211, 184);
-  else if (card == CARD_QUESTION) bg = rgb(249, 223, 160);
   else if (card == CARD_SUN) bg = rgb(207, 224, 240);
   else if (card == CARD_LEVEL || card == CARD_LEVELUP) bg = rgb(207, 227, 191);
   uint16_t palette[16] = {
@@ -621,6 +750,34 @@ void showCard(Card card, uint32_t howLong, bool urgent) {
     rgb(240, 180, 40), rgb(94, 143, 69), rgb(90, 145, 205), rgb(205, 60, 50), rgb(205, 60, 50),
     dark ? rgb(240, 238, 230) : rgb(20, 20, 19), TFT_WHITE, rgb(138, 90, 51), dark ? rgb(60, 60, 57) : rgb(251, 233, 192)
   };
+  auto paint = [&](uint8_t i, uint32_t day, uint32_t night) { palette[i] = tft.color24to16(dark ? night : day); };
+  if (card == CARD_WEATHER) {
+    paint(M_BG, 0xBFE3F2, 0x1C2B3A);
+    paint(M_YELLOW, 0xFFC247, 0xE8E4CF);         // sun, moon
+    paint(M_GREY, 0x93A1AB, 0x5D6B77);           // rain cloud
+    paint(M_LIGHT, 0xFFFFFF, 0x3D4F60);          // small clouds
+    paint(M_BLUE, 0x3F7FC4, 0x5A91CD);
+    paint(M_BOX, 0x2B2B29, 0x45586A);
+    paint(M_GROUND, 0x7FB069, 0x3F6134);
+  } else if (card == CARD_SUBS) {
+    paint(M_BG, 0xE4EFD9, 0x232B1F);
+    paint(M_GREEN, 0x6FAE5A, 0x5D9449);          // stairs
+    paint(M_LIGHT, 0xC5D6B8, 0x45523C);
+    paint(M_BOX, 0x2B2B29, 0x4D5A45);
+    paint(M_GROUND, 0x8FBB78, 0x36502B);
+  }
+  if (card == CARD_PCBACK || card == CARD_PCGONE) {
+    paint(M_BG, 0xFBE9C0, 0xFBE9C0);
+    paint(M_WHITE, 0xFAF9F5, 0xFAF9F5);
+    paint(M_LIGHT, 0xCDCABE, 0xCDCABE);
+    paint(M_GREEN, 0x5E8F45, 0x5E8F45);
+    paint(M_GREY, 0x33322F, 0x33322F);           // screen off
+    paint(M_PALE, 0xCFD6E6, 0xCFD6E6);           // background, the PC is off
+  }
+  if (isNightScene(card)) nightPalette(card, palette);
+  if (isMoment(card)) momentPalette(card, palette);
+  if (isDayScene(card)) dayPalette(card, palette);
+  if (isIdea(card)) ideaPalette(card, palette);
   c.createPalette(palette, 16);
 
   uint32_t minutes = sBreakMinutes ? sBreakMinutes : 90;
@@ -632,6 +789,7 @@ void showCard(Card card, uint32_t howLong, bool urgent) {
   bool asked = urgent;
   bool once = card == CARD_MORNING || card == CARD_DAY;
   bool extra = sExtraNow;
+  bool home = homeOn();
   bool alsoWhileWorking = (urgent && !(once && before == CL_IDLE)) || petted || card == CARD_FOCUS;
   sCardNow = card;
   sCardTakesTap = urgent;
@@ -645,8 +803,10 @@ void showCard(Card card, uint32_t howLong, bool urgent) {
     if (alsoWhileWorking ? state == CL_WAITING && before != CL_WAITING
                          : state != CL_IDLE && !(extra && calm(state))) break;
     if (sCardAsked != CARD_NONE || (demoOn() && sDemoAt != demo)) break;
-    if (!alsoWhileWorking && !once && cardIsDue()) break;
+    if (!alsoWhileWorking && !once && (cardIsDue() || homeOn() != home)) break;
     if (card == CARD_FOCUS && !asked && !sFocusOn) break;
+    if (isDayScene(card) && !sCardTest && isSleepZone()) break;   // 22:00
+    if (card == CARD_NOWIFI && !sCardTest && !wifiGone()) break;   // it is back
     uint32_t t = millis();
     c.fillSprite(M_BG);
     switch (card) {
@@ -665,13 +825,19 @@ void showCard(Card card, uint32_t howLong, bool urgent) {
       case CARD_COLD:   drawRoomCard(c, t, false); break;
       case CARD_HOT:    drawRoomCard(c, t, true); break;
       case CARD_COUNT:  drawCountCard(c, t); break;
-      case CARD_SUBS:   drawSubsCard(c, t, false); break;
-      case CARD_SUBSPARTY: drawSubsCard(c, t, true); break;
-      case CARD_QUESTION: drawQuestionCard(c, t); break;
+      case CARD_SUBS:   drawSubsCard(c, t); break;
+      case CARD_SUBSPARTY: drawSubsParty(c, t); break;
       case CARD_SUN:    drawSunCard(c, t); break;
       case CARD_LEVEL:  drawLevelCard(c, t, false); break;
       case CARD_LEVELUP: drawLevelCard(c, t, true); break;
-      default: break;
+      case CARD_NEWYEAR: drawNewYearCard(c, t); break;
+      case CARD_PCBACK: drawPcBackCard(c, t - start); break;
+      case CARD_PCGONE: drawPcGoneCard(c, t - start); break;
+      default: if (isNightScene(card)) drawNightScene(c, card, t, t - start);
+               else if (isMoment(card)) drawMoment(c, card, t - start);
+               else if (isDayScene(card)) drawDayScene(c, card, t - start);
+               else if (isIdea(card)) drawIdea(c, card, t - start);
+               break;
     }
     c.pushSprite(0, 0);
     delay(5);
@@ -687,14 +853,25 @@ bool showDueCard() {
   bool asked = sCardAsked != CARD_NONE;
   sCardAsked = CARD_NONE;        // a new wish during this card is kept
   bool once = card == CARD_MORNING || card == CARD_DAY;
-  showCard(card, asked ? 10000 : once ? 300000 : card == CARD_BREAK ? 30000 : 15000, true);
+  sCardTest = asked;
+  showCard(card, card == CARD_PCBACK || card == CARD_PCGONE ? PC_CARD_MS : asked ? 10000 : once ? 300000 : card == CARD_NEWYEAR ? 60000 : card == CARD_BREAK ? 30000 : 15000, true);
+  sCardTest = false;
   // Only now it counts as seen. A chat that needs you may have cut it short.
   if (asked) return true;
   if (card == CARD_LOW) sLowWarned = lowKey(lowLimit());
   else if (card == CARD_BREAK) sBreakMinutes = 0;
   else if (card == CARD_GOAL) sYtParty = -1;
   else if (card == CARD_SUBSPARTY) sSubsParty = false;
+  else if (card == CARD_NEWYEAR) newYearDone();
   else if (card == CARD_LEVELUP) sLevelUp = false;
+  else if (card == CARD_PCBACK) sPcBackAt = 0;
+  else if (card == CARD_LIMITFULL) sWatch5.due = sWatchWeek.due = false;
+  else if (card == CARD_NEWSUB) sSubsNew = 0;
+  else if (card == CARD_UMBRELLA) dayDone("umbrella", sUmbrellaDay);
+  else if (card == CARD_SUNSET) dayDone("sunset", sSunsetDay);
+  else if (card == CARD_NOWIFI) {}       // comes again until Wi-Fi is back
+  else if (card == CARD_PCGONE) sPcGoneShown = sPcSeenAt;
+  else if (card == CARD_LATE) sLateShownAt = max<uint32_t>(millis(), 1);
   else if (once) onceDone(card == CARD_MORNING);
   else sRoomShownAt = millis();
   return true;
@@ -712,46 +889,78 @@ bool showFocus() {
   return true;
 }
 
-// The extra screens take turns. Returns false when none has anything to show.
-bool showExtraCard() {
-  static const uint8_t turns[] = {CARD_SUN, CARD_CHANNEL, CARD_WEATHER, CARD_LEVEL, CARD_SUBS, CARD_QUESTION, CARD_LIMITS, CARD_COUNT};
-  static uint8_t turn = 0;
-  bool working = claudeView().state != CL_IDLE;
-  YtVideo v;
+// Has this screen something real to show now? Nothing here waits for the PC: the weather
+// and YouTube come over Wi-Fi, the rest is saved on Pogo. Only the limits need the PC.
+bool cardReady(Card card) {
   Countdown count;
   int days;
-  for (size_t tries = 0; tries < sizeof(turns); tries++) {
-    Card card = (Card)turns[turn++ % sizeof(turns)];
-    if (card == CARD_CHANNEL && (!sChannel.goal || !ytGet(0, v))) continue;
-    if (card == CARD_SUBS && !sChannel.goal) continue;
-    if (card == CARD_WEATHER && !weatherNow().known) continue;
-    if (card == CARD_SUN && !weatherNow().sunUp) continue;
-    if (card == CARD_QUESTION && !dayNumber()) continue;
-    if (card == CARD_COUNT && !countNow(count, days)) continue;
-    if (card == CARD_LIMITS) {
-      if (working || !usageNow().known) continue;   // the Claude screen has the bars already
-      if (lowLimit().low) card = CARD_LOW;
-    }
-    showCard(card, 12000, false);
-    return true;
+  if (isDayScene(card)) return dayFits(card, hourNow());
+  if (isIdea(card)) return ideaReady(card);
+  switch (card) {
+    case CARD_CHANNEL: return sChannel.goal && sYtKnown;
+    case CARD_SUBS:    return sChannel.goal;
+    case CARD_WEATHER: return weatherNow().known;
+    case CARD_SUN:     return weatherNow().sunUp;
+    case CARD_COUNT:   return countNow(count, days);
+    case CARD_LIMITS:  return !homeOn() && usageNow().known;
+    default:           return true;
   }
-  return false;
 }
 
+void showMixCard(Card card, uint32_t howLong) {
+  if (card == CARD_COUNT && isNewYear()) card = CARD_NEWYEAR;   // all day on 1 January
+  if (card == CARD_LIMITS && lowLimit().low) card = CARD_LOW;
+  showCard(card, howLong, false);
+}
+
+// Every 2 minutes while Claude works, for a short time. The Claude screen has the limits.
 bool showExtraWhileWorking() {
+  static const Card turns[] = {CARD_SUN, CARD_CHANNEL, CARD_WEATHER, CARD_LEVEL, CARD_SUBS, CARD_COUNT};
+  const size_t n = sizeof(turns) / sizeof(turns[0]);
+  static uint8_t turn = 0;
   if (!extraDue()) return false;
-  sExtraNow = true;
-  bool shown = showExtraCard();
-  sExtraNow = false;
+  bool shown = false;
+  for (size_t tries = 0; tries < n && !shown; tries++) {
+    Card card = turns[turn++ % n];
+    if (!cardReady(card)) continue;
+    sExtraNow = shown = true;
+    showMixCard(card, 12000);
+    sExtraNow = false;
+  }
   sExtraAt = millis();
   return shown;
 }
 
-// While nothing runs the mascot sleeps next to a big clock. In the daytime an
-// extra screen comes by every minute.
+// While nothing runs, 7:00 to 22:00, the same with the PC on or off: every screen once
+// in a random order, then a new round. Never the same screen twice in a row.
+const uint32_t MIX_MS = 30000;
+const Card kMix[] = {CARD_SUN, CARD_CHANNEL, CARD_WEATHER, CARD_LEVEL, CARD_SUBS, CARD_LIMITS, CARD_COUNT,
+                     CARD_TEA, CARD_PLANT, CARD_MOMO, CARD_BUTTERFLY, CARD_MUSIC, CARD_BOOK,
+                     CARD_FUNNY, CARD_GARDEN, CARD_FISH, CARD_BUILDING, CARD_COUNTER, CARD_STADIUM,
+                     CARD_TREE, CARD_CAT, CARD_MOON, CARD_BIRD};
+static_assert(sizeof(kCardNames) / sizeof(kCardNames[0]) <= 64, "one bit per card");
+
+Card nextMixCard() {
+  static uint64_t seen = 0;              // one bit per card, this round
+  static Card last = CARD_NONE;
+  for (int round = 0; round < 2; round++) {
+    Card open[sizeof(kMix) / sizeof(kMix[0])];
+    int n = 0;
+    for (Card card : kMix)
+      if (!(seen >> card & 1) && card != last && cardReady(card)) open[n++] = card;
+    if (n) {
+      last = open[random(n)];
+      seen |= 1ULL << last;
+      if (last == CARD_CAT) sCatAt = max<uint32_t>(millis(), 1);
+      return last;
+    }
+    seen = 0;                            // all shown: a new round
+  }
+  return cardReady(last) ? last : CARD_NONE;   // only one screen has data
+}
+
 void showQuietCard() {
-  static bool extra = true;
-  extra = !extra;
-  if (extra && !isSleepZone() && showExtraCard()) return;
-  showCard(CARD_SLEEP, 60000, false);
+  Card card = isSleepZone() ? nightCard() : nextMixCard();
+  if (isSleepZone()) showCard(card, 60000, false);
+  else showMixCard(card == CARD_NONE ? CARD_SLEEP : card, MIX_MS);
 }

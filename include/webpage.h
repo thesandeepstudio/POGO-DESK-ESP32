@@ -43,7 +43,7 @@ const char kWebPage[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 
 <h2>Touch pad</h2>
 <p>Works like the touch pad until you connect one.</p>
-<button id="tap" class="big">Tap (jump in the game)</button>
+<button id="tap" class="big">Tap</button>
 <div class="g" id="touch"></div>
 
 <h2>When Claude works</h2>
@@ -52,6 +52,14 @@ const char kWebPage[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 
 <h2>Everyday screens</h2>
 <div class="g" id="day"></div>
+
+<h2>During the day</h2>
+<p>These take turns from 7:00 to 22:00 when nothing runs, 30 seconds each. The clocks show an example time here, all other numbers are real.</p>
+<div class="g" id="daytime"></div>
+
+<h2>At night</h2>
+<p>These come by themselves from 22:00 to 7:00. Here they show an example time.</p>
+<div class="g" id="night"></div>
 
 <h2>Reminders and parties</h2>
 <div class="g" id="alert"></div>
@@ -71,7 +79,7 @@ const char kWebPage[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 const $ = id => document.getElementById(id);
 const card = n => '/show?card=' + n, demo = q => '/demo?' + q;
 const groups = {
-  touch: [['Long press: hearts','/press?n=long'],['Double tap: dino game','/press?n=2','skip']],
+  touch: [['Long press: hearts','/press?n=long']],
   claude: [['Coding',demo('s=working&k=coding')],['Reading',demo('s=working&k=reading')],
     ['Searching',demo('s=working&k=searching')],['Designing',demo('s=working&k=designing')],
     ['Running in background',demo('s=background')],['Done',demo('s=done')],
@@ -79,12 +87,22 @@ const groups = {
     ['3 jobs',demo('s=working&n=3')],['8 jobs',demo('s=working&n=8')]],
   day: [['Sleeping + clock',card('sleep')],['Channel overview',card('channel')],['Subscriber goal',card('subs')],
     ['Claude limits',card('limits')],['Weather',card('weather')],['Sun and moon',card('sun')],
-    ['Countdown',card('countdown')],['Question of the day',card('question')],['Pogo\'s level',card('level')],
+    ['Countdown',card('countdown')],['Pogo\'s level',card('level')],
     ['Focus timer',card('focus')],['Petting',card('pet')]],
+  daytime: [['Tea in the morning',card('tea')],['The plant',card('plant')],['Momo time',card('momo')],
+    ['The butterfly',card('butterfly')],['Music',card('music')],['A book before bed',card('book')],
+    ['Funny moments',card('funny')],['Pogo\'s garden',card('garden')],['Subscriber fish',card('fish')],
+    ['Building site',card('building')],['Rolling counter',card('counter')],['Full stadium',card('stadium')],
+    ['Season tree',card('tree')],['Pogo\'s cat',card('cat')],['Trip to the Moon',card('moon')],['A bird visits',card('bird')]],
+  night: [['22:00 Evening sky',card('evening')],['0:00 Dreams',card('dreams')],['4:00 Fireflies',card('fireflies')],
+    ['5:00 Morning is near',card('dawn')],['Still working: it is late',card('late')]],
   alert: [['Good morning',card('morning')],['Your day',card('day')],['Take a break',card('break')],
     ['Limit is low',card('low')],['Room too cold',card('cold')],
-    ['Room too hot',card('hot')],['Video goal party',card('goal')],['Subscriber party',card('subsparty')],['Level up',card('levelup')]],
-  do: [['Focus timer on / off','/focus?q=1','skip'],['Clear "done" or "needs you"','/clear?q=1','skip']]
+    ['Room too hot',card('hot')],['Video goal party',card('goal')],['Subscriber party',card('subsparty')],['Level up',card('levelup')],['Happy New Year',card('newyear')],['Limit is full again',card('limitfull')],['New subscriber',card('newsub')],
+    ['Umbrella tomorrow',card('umbrella')],['Wi-Fi is gone',card('nowifi')],['Sunset soon',card('sunset')],
+    ['PC is gone',card('pcgone')],['PC is back',card('pcback')]],
+  do: [['Focus timer on / off','/focus?q=1','skip'],['Clear "done" or "needs you"','/clear?q=1','skip'],
+    ['Test Home mode on / off','/home?q=1','skip']]
 };
 const list = [];
 let playing = 0, hold = 0;
@@ -126,7 +144,7 @@ async function refresh() {
   try {
     const c = await (await fetch('/claude')).json(), s = await (await fetch('/stats.json')).json(),
           m = await (await fetch('/more.json')).json();
-    if (Date.now() > hold) $('now').textContent = 'On screen: ' + (c.game ? 'dino game' : c.card !== 'none' ? c.card : c.text || c.show);
+    if (Date.now() > hold) $('now').textContent = 'On screen: ' + (c.card !== 'none' ? c.card : c.text || c.show);
     $('happy').textContent = Math.round(s.happy) + ' of 100';
     $('room').textContent = (Number.isFinite(s.temp) ? s.temp.toFixed(1) + ' °C' : '--') + ', ' + (Number.isFinite(s.hum) ? Math.round(s.hum) + ' % humid' : '--');
     $('streak').textContent = s.streak + (s.streak === 1 ? ' day' : ' days');

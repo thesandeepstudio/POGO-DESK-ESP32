@@ -7,6 +7,7 @@ const char* CHANNEL_URL = "https://www.youtube.com/channel/UCEqiqrL1UilvPnJKkrao
 struct Channel { uint32_t subs, videos, goal; };   // goal 0 = nothing read yet
 static Channel sChannel = {};
 static volatile bool sSubsParty = false;
+static volatile uint32_t sSubsNew = 0;             // new subscribers not shown yet
 static volatile uint32_t sSubsPartyGoal = 0;
 
 static uint32_t subsNextGoal(uint32_t n) {
@@ -83,6 +84,8 @@ static bool channelFetch() {
   http.end();
   Serial.printf("Channel: %d subscribers, %d videos, %lu ms\n", subs, videos, (unsigned long)(millis() - start));
   if (subs < 0) return false;
+  if (subs == 0 && sChannel.subs) return false;      // a bad answer, keep the last real count
+  if (sChannel.goal && (uint32_t)subs > sChannel.subs) sSubsNew = sSubsNew + (subs - sChannel.subs);
 
   Channel c = sChannel;
   c.subs = subs;

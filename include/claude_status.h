@@ -5,6 +5,7 @@
 #include <Arduino.h>
 #include <algorithm>
 #include <Preferences.h>
+#include "home.h"
 
 enum ClaudeState : uint8_t { CL_IDLE, CL_WORKING, CL_BACKGROUND, CL_DONE, CL_ERROR, CL_WAITING };
 
@@ -151,6 +152,7 @@ static ClaudeView claudeView() {
     }
     return v;
   }
+  if (homeOn()) return v;        // the PC is off: its jobs are old news
   ClaudeJob all[CLAUDE_SLOTS];
   int n = 0;
   portENTER_CRITICAL(&sClaudeMux);
@@ -188,6 +190,7 @@ static ClaudeView claudeView() {
 // only background work, it clears that. Working always stays.
 static bool claudeDismiss() {
   if (demoOn()) { sDemoAt = 0; return true; }
+  if (homeOn()) return false;    // nothing of Claude is on screen
   bool cleared = false;
   portENTER_CRITICAL(&sClaudeMux);
   uint32_t now = millis();

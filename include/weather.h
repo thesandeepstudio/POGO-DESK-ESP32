@@ -20,6 +20,7 @@ struct Weather {
 };
 
 static Weather sWeather = {};
+static volatile uint32_t sWeatherAt = 0;   // millis() of the last good answer
 static portMUX_TYPE sWeatherMux = portMUX_INITIALIZER_UNLOCKED;
 
 static Weather weatherNow() {
@@ -74,6 +75,7 @@ static bool weatherFetch() {
   }
   portENTER_CRITICAL(&sWeatherMux);
   sWeather = w;
+  sWeatherAt = millis();
   portEXIT_CRITICAL(&sWeatherMux);
   return true;
 }
