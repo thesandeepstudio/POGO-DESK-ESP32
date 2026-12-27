@@ -34,6 +34,14 @@ float ldrSmoothed = -1.0f;
 
 // --- Network (network stays on for the web dashboard + sleepy zone clock) ---
 #include "secrets.h"   // Wi-Fi name and password
+#if __has_include("new_wifi.h")
+#include "new_wifi.h"  // a second Wi-Fi, for the day the password changes
+#endif
+#ifndef NEW_WIFI_NAME
+#define NEW_WIFI_NAME ""
+#define NEW_WIFI_PASSWORD ""
+#endif
+#include "wifi_update.h"
 const long gmtOffsetSec = 5 * 3600 + 45 * 60; // Kathmandu = UTC+5:45
 const int daylightOffsetSec = 0;              // Nepal has no DST
 const char* ntpServer = "pool.ntp.org";
@@ -537,9 +545,10 @@ void onTouchEdge(bool down, unsigned long at) {
   sPlayReaction = true;
 }
 
-bool touchActionPending() { return sPlayLove || sPlayReaction; }
+bool touchActionPending() { return sUpdating || sPlayLove || sPlayReaction; }
 
 void handleTouch() {
+  sScreenAt = max<uint32_t>(millis(), 1);
   TouchEdge edge;
   while (touchNext(edge)) onTouchEdge(edge.down, edge.at);
 
@@ -555,12 +564,20 @@ void handleTouch() {
 
 void ensureWiFi() {
   if (WiFi.status() != WL_CONNECTED) {
+    // The last one that worked first, then the other one.
+    static bool useNew = false;
+    const bool haveNew = strlen(NEW_WIFI_NAME) > 0;
+    WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
-    WiFi.begin(ssid, password);
-    unsigned long t0 = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 6000) {
-      delay(50);
-      yield();
+    for (int tries = 0; tries < (haveNew ? 2 : 1) && WiFi.status() != WL_CONNECTED; tries++) {
+      if (tries) { useNew = !useNew; WiFi.disconnect(); delay(100); }
+      WiFi.begin(useNew ? NEW_WIFI_NAME : ssid, useNew ? NEW_WIFI_PASSWORD : password);
+      unsigned long t0 = millis();
+      while (WiFi.status() != WL_CONNECTED && millis() - t0 < 6000) {
+        sScreenAt = millis();
+        delay(50);
+        yield();
+      }
     }
     if (WiFi.status() != WL_CONNECTED) {
       Serial.println("WiFi connect failed (will retry in loop)");
@@ -753,6 +770,12 @@ void handleMore() {
   doc["sunDown"] = we.sunDown;
   doc["jobs"] = sAllJobs;
   doc["level"] = levelFor(sAllJobs);
+  doc["app"] = appId();
+  doc["slot"] = esp_ota_get_running_partition()->label;
+  doc["trial"] = (bool)sOnTrial;
+  doc["lastUpdate"] = sUpdateLast;
+  doc["up"] = millis() / 1000;
+  doc["reset"] = (int)esp_reset_reason();
   doc["weekJobs"] = weekNow().jobs;
   doc["weekMinutes"] = weekNow().minutes;
   String out;
@@ -847,6 +870,8 @@ void webTask(void* arg) {
   bool restored = false;
   for (;;) {
     server.handleClient();
+    trialCheck();
+    updateLoop();
     // The internet time can arrive late, also while a Claude screen is open.
     if (!sClockValid && time(nullptr) > 1700000000) sClockValid = true;
     if (!restored && sClockValid) {
@@ -884,6 +909,7 @@ void showIdentityCard();
 
 void setup() {
   Serial.begin(115200);
+  trialBegin();
 
   touchBegin(touchPin);
   dht.begin();
@@ -960,6 +986,7 @@ void loop() {
   handleTouch();
   tickHappiness();
   readSensors();
+  if (sUpdating) { showUpdating(); return; }
 
   // Keep WiFi + the Kathmandu clock healthy (a failed boot sync must not
   // trap Pogo in sleepy mode all day, and the dashboard needs a link).

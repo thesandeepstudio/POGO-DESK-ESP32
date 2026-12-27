@@ -6,6 +6,7 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include "wifi_update.h"
 
 const char* YT_NAME = "But Why, Rusty?";
 const char* YT_FEED = "https://www.youtube.com/feeds/videos.xml?channel_id=UCEqiqrL1UilvPnJKkrao9FA";
@@ -228,7 +229,7 @@ static void ytTask(void* arg) {
   uint32_t videoAt = millis(), weatherAt = millis(), channelAt = millis();
   for (;;) {
     bool ready = WiFi.status() == WL_CONNECTED && time(nullptr) > 1700000000;
-    if (!ready) { delay(3000); continue; }
+    if (!ready || sUpdating) { delay(3000); continue; }
     if ((int32_t)(millis() - videoAt) >= 0) videoAt = millis() + (ytFetch() ? YT_EVERY_MS : 120000);
     if ((int32_t)(millis() - weatherAt) >= 0) weatherAt = millis() + (weatherFetch() ? 30UL * 60000UL : 120000);
     if ((int32_t)(millis() - channelAt) >= 0) channelAt = millis() + (channelFetch() ? 3600000UL : 600000UL);

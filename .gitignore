@@ -4,3 +4,5 @@
 .vscode/launch.json
 .vscode/ipch
 include/secrets.h
+include/ota_password.h
+include/new_wifi.h

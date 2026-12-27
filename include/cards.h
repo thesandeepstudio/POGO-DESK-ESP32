@@ -889,6 +889,39 @@ bool showFocus() {
   return true;
 }
 
+// While a new version comes over Wi-Fi.
+void showUpdating() {
+  TFT_eSprite c(&tft);
+  c.setColorDepth(4);
+  if (!c.createSprite(280, 240)) { delay(100); return; }
+  uint16_t palette[16] = {};
+  auto paint = [&](uint8_t i, uint32_t rgb) { palette[i] = tft.color24to16(rgb); };
+  bool dark = isSleepZone();
+  paint(M_BG, dark ? 0x1C2B3A : 0xFBE9C0);
+  paint(M_ORANGE, 0xD97757);
+  paint(M_DARK, 0x141413);
+  paint(M_TEXT, dark ? 0xF0EEE6 : 0x141413);
+  paint(M_LIGHT, dark ? 0x3D4F60 : 0xE3CF9F);
+  paint(M_GREEN, 0x5E8F45);
+  c.createPalette(palette, 16);
+  while (sUpdating) {
+    handleTouch();
+    uint32_t t = millis(), size = max((uint32_t)sUpdateSize, (uint32_t)1);
+    int percent = min<uint32_t>((uint64_t)sUpdateGot * 100 / size, 100);
+    c.fillSprite(M_BG);
+    cardText(c, "Updating...", 140, 34, &FreeSansBold18pt7b);
+    momentMascot(c, 140, 150 - (int)(fabsf(sinf(t / 300.0f)) * 5), 56, 8, t % 3400 < 140 ? EYES_BLINK : EYES_OPEN);
+    c.fillRect(40, 172, 200, 18, M_LIGHT);
+    c.fillRect(43, 175, 194 * percent / 100, 12, M_GREEN);
+    char b[8];
+    snprintf(b, sizeof(b), "%d%%", percent);
+    cardText(c, b, 140, 212, &FreeSansBold12pt7b);
+    c.pushSprite(0, 0);
+    delay(100);                          // leave the time for the new version
+  }
+  c.deleteSprite();
+}
+
 // Has this screen something real to show now? Nothing here waits for the PC: the weather
 // and YouTube come over Wi-Fi, the rest is saved on Pogo. Only the limits need the PC.
 bool cardReady(Card card) {

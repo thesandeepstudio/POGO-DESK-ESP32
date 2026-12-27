@@ -1,5 +1,6 @@
-# Single 4MB factory app slot - no OTA (upload via serial).
-# NVS keeps the same 0x9000 offset so happiness/streak data survives.
-nvs,      data, nvs,     0x9000,  0x5000,
-phy_init, data, phy,     0xf000,  0x1000,
-factory,  app,  factory, 0x10000, 0x3E0000,
+# Two app slots for updates over Wi-Fi: the new version goes into the free slot.
+# NVS keeps the same place and size so happiness/streak/level data survives.
+nvs,      data, nvs,     0x9000,   0x5000,
+otadata,  data, ota,     0xe000,   0x2000,
+app0,     app,  ota_0,   0x10000,  0x1F0000,
+app1,     app,  ota_1,   0x200000, 0x1F0000,
