@@ -1,7 +1,7 @@
 {
- "version": 3,
- "size": 1264672,
- "sha256": "612a52b309e7f48b6bdee10bcac159160c3608cc52f0ce19c01eedd71d1196fb",
- "notes": "Welcome home screen",
- "sig": "MEQCIEeiAC+8+QkTb087YGd/cYsKI1D59BzaLuYEb2CWeiRcAiBz/+/oR/Z/Fz5aCXL9J6z7W/PyIaFVqDz8pPGmqiRtgA=="
+ "version": 4,
+ "size": 1277856,
+ "sha256": "ab0c6719bc3dc807c36238b00773add1c57b7c3ef0e2def874c3274915ca3490",
+ "notes": "QR code to connect your phone",
+ "sig": "MEUCIQDrdCYkKRu5DQMG0BSHZmjHoecoGIO7uLmSwrUsUYoaAAIgZ+hrx7XV10bNzeCGy0l7xIxUQoLDUzu/4skDoQF/Chc="
 }
