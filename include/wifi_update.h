@@ -13,12 +13,7 @@
 #include <mbedtls/sha256.h>
 #include <esp_ota_ops.h>
 #include <esp_timer.h>
-#if __has_include("ota_password.h")
-#include "ota_password.h"
-#endif
-#ifndef OTA_PASSWORD
-#define OTA_PASSWORD ""                  // no password file = no updates over Wi-Fi
-#endif
+#include "private_keys.h"
 #ifndef TRIAL_MS
 #define TRIAL_MS (4 * 60000UL)
 #endif
@@ -85,10 +80,48 @@ static void updateHex(const uint8_t* in, size_t n, char* out) {
   for (size_t i = 0; i < n; i++) snprintf(out + i * 2, 3, "%02x", in[i]);
 }
 
+// --- Writing a new version into the free slot, for both ways: from the PC and from GitHub ---
+static mbedtls_sha256_context sUpdateSha;
+static portMUX_TYPE sUpdateMux = portMUX_INITIALIZER_UNLOCKED;
+
+// Every step answers nullptr or the reason why not.
+static const char* updateOpen(uint32_t size) {
+  portENTER_CRITICAL(&sUpdateMux);
+  bool busy = sUpdating;
+  if (!busy) { sUpdateGot = 0; sUpdateSize = size; sUpdating = true; }
+  portEXIT_CRITICAL(&sUpdateMux);
+  if (busy) return "another update is running";
+  if (!Update.begin(size)) { sUpdating = false; return "too big or no free slot"; }
+  mbedtls_sha256_init(&sUpdateSha);
+  mbedtls_sha256_starts_ret(&sUpdateSha, 0);
+  return nullptr;
+}
+
+static bool updateAdd(uint8_t* buf, size_t n) {
+  bool ok = Update.write(buf, n) == n;
+  if (!ok) snprintf(sUpdateLast, sizeof(sUpdateLast), "memory: %s", Update.errorString());
+  mbedtls_sha256_update_ret(&sUpdateSha, buf, n);
+  sUpdateGot = sUpdateGot + n;
+  return ok;
+}
+
+static const char* updateClose(bool ok, const char* shaHex) {
+  uint8_t got[32];
+  char gotHex[65];
+  mbedtls_sha256_finish_ret(&sUpdateSha, got);
+  mbedtls_sha256_free(&sUpdateSha);
+  updateHex(got, 32, gotHex);
+  const char* why = nullptr;
+  if (!ok || memcmp(gotHex, shaHex, 64) != 0) { Update.abort(); why = "the file did not arrive complete"; }
+  else if (!Update.end()) why = "the file is not a Pogo version";
+  if (why) sUpdating = false;            // else it stays on until the restart
+  return why;
+}
+
 // One line back to the PC: "ok" or the reason.
 static const char* updateReceive(WiFiClient& c) {
-  if (strlen(OTA_PASSWORD) < 20) return "no password set";
-  uint8_t random[16], proof[32], want[32];
+  if (strlen(sKeys.update) < 20) return "no password set";
+  uint8_t random[16], proof[32];
   char once[33], head[200];
   esp_fill_random(random, sizeof(random));
   updateHex(random, 16, once);
@@ -99,8 +132,8 @@ static const char* updateReceive(WiFiClient& c) {
   head[136] = 0;
   char text[106];
   snprintf(text, sizeof(text), "%s%.72s", once, head);
-  mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), (const uint8_t*)OTA_PASSWORD,
-                  strlen(OTA_PASSWORD), (const uint8_t*)text, strlen(text), proof);
+  mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), (const uint8_t*)sKeys.update,
+                  strlen(sKeys.update), (const uint8_t*)text, strlen(text), proof);
   char proofHex[65];
   updateHex(proof, 32, proofHex);
   uint8_t diff = 0;
@@ -111,35 +144,17 @@ static const char* updateReceive(WiFiClient& c) {
   char sizeHex[9] = {};
   memcpy(sizeHex, head, 8);
   uint32_t size = strtoul(sizeHex, nullptr, 16);
-  if (!Update.begin(size)) return "too big or no free slot";
+  const char* why = updateOpen(size);
+  if (why) return why;
   c.print("GO\n");
-  sUpdateSize = size;
-  sUpdateGot = 0;
-  sUpdating = true;
   static uint8_t buf[1024];
-  mbedtls_sha256_context ctx;
-  mbedtls_sha256_init(&ctx);
-  mbedtls_sha256_starts_ret(&ctx, 0);
   bool ok = true;
   while (ok && sUpdateGot < size) {
     size_t n = min<uint32_t>(sizeof(buf), size - sUpdateGot);
-    ok = updateRead(c, buf, n, 10000);
-    if (!ok) break;
-    ok = Update.write(buf, n) == n;
-    if (!ok) snprintf(sUpdateLast, sizeof(sUpdateLast), "memory: %s", Update.errorString());
-    mbedtls_sha256_update_ret(&ctx, buf, n);
-    sUpdateGot = sUpdateGot + n;
+    ok = updateRead(c, buf, n, 10000) && updateAdd(buf, n);
   }
-  mbedtls_sha256_finish_ret(&ctx, want);
-  mbedtls_sha256_free(&ctx);
-  char shaHex[65];
-  updateHex(want, 32, shaHex);
-  if (!ok || memcmp(shaHex, head + 8, 64) != 0) {
-    Update.abort();
-    sUpdating = false;
-    return "the file did not arrive complete";
-  }
-  if (!Update.end()) { sUpdating = false; return "the file is not a Pogo version"; }
+  why = updateClose(ok, head + 8);
+  if (why) return why;
   return "ok";
 }
 
@@ -149,7 +164,7 @@ static void updateLoop() {               // web task
   if (!open) { sUpdateServer.begin(); open = true; }
   WiFiClient c = sUpdateServer.available();
   if (!c) return;
-  sUpdateGot = 0;
+  if (!sUpdating) sUpdateGot = 0;
   sUpdateLast[0] = 0;
   const char* answer = updateReceive(c);
   if (!sUpdateLast[0]) snprintf(sUpdateLast, sizeof(sUpdateLast), "%s", answer);

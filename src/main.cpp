@@ -33,20 +33,15 @@ float ldrSmoothed = -1.0f;
 
 
 // --- Network (network stays on for the web dashboard + sleepy zone clock) ---
-#include "secrets.h"   // Wi-Fi name and password
-#if __has_include("new_wifi.h")
-#include "new_wifi.h"  // a second Wi-Fi, for the day the password changes
-#endif
-#ifndef NEW_WIFI_NAME
-#define NEW_WIFI_NAME ""
-#define NEW_WIFI_PASSWORD ""
-#endif
 #include "wifi_update.h"
 const long gmtOffsetSec = 5 * 3600 + 45 * 60; // Kathmandu = UTC+5:45
 const int daylightOffsetSec = 0;              // Nepal has no DST
 const char* ntpServer = "pool.ntp.org";
 
 #include "day.h"
+#include "home.h"
+#include "github_update.h"
+#include "phone.h"
 
 // --- Identity ---
 const char* PET_NAME = "Pogo";
@@ -566,12 +561,12 @@ void ensureWiFi() {
   if (WiFi.status() != WL_CONNECTED) {
     // The last one that worked first, then the other one.
     static bool useNew = false;
-    const bool haveNew = strlen(NEW_WIFI_NAME) > 0;
+    const bool haveNew = sKeys.wifi[1][0] != 0;
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
     for (int tries = 0; tries < (haveNew ? 2 : 1) && WiFi.status() != WL_CONNECTED; tries++) {
       if (tries) { useNew = !useNew; WiFi.disconnect(); delay(100); }
-      WiFi.begin(useNew ? NEW_WIFI_NAME : ssid, useNew ? NEW_WIFI_PASSWORD : password);
+      WiFi.begin(sKeys.wifi[useNew], sKeys.pass[useNew]);
       unsigned long t0 = millis();
       while (WiFi.status() != WL_CONNECTED && millis() - t0 < 6000) {
         sScreenAt = millis();
@@ -609,6 +604,7 @@ void ensureWiFi() {
 // is needed against the drawing code.
 
 #include "webpage.h"
+#include "sd_card.h"
 
 WebServer server(80);
 
@@ -771,6 +767,7 @@ void handleMore() {
   doc["jobs"] = sAllJobs;
   doc["level"] = levelFor(sAllJobs);
   doc["app"] = appId();
+  doc["version"] = POGO_VERSION;
   doc["slot"] = esp_ota_get_running_partition()->label;
   doc["trial"] = (bool)sOnTrial;
   doc["lastUpdate"] = sUpdateLast;
@@ -778,6 +775,65 @@ void handleMore() {
   doc["reset"] = (int)esp_reset_reason();
   doc["weekJobs"] = weekNow().jobs;
   doc["weekMinutes"] = weekNow().minutes;
+  String out;
+  serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
+// GET /update says how it stands. POST do=now looks on GitHub and installs, auto=0 or 1 is the switch.
+void handleUpdate() {
+  if (server.method() == HTTP_POST) {
+    if (server.arg("do") == "now") sReleaseAsked = true;
+    else if (server.arg("auto") == "0" || server.arg("auto") == "1") releaseSetAuto(server.arg("auto") == "1");
+    else { server.send(400, "text/plain", "do=now, auto=0 or auto=1"); return; }
+  }
+  char state[sizeof(sReleaseState)], notes[sizeof(sReleaseNotes)];
+  portENTER_CRITICAL(&sReleaseMux);
+  strlcpy(state, sReleaseState, sizeof(state));
+  strlcpy(notes, sReleaseNotes, sizeof(notes));
+  portEXIT_CRITICAL(&sReleaseMux);
+  JsonDocument doc;
+  doc["version"] = POGO_VERSION;
+  doc["newest"] = (uint32_t)sReleaseNewest;
+  doc["notes"] = notes;
+  doc["state"] = sReleaseAsked ? "Looking on GitHub..." : state;
+  doc["auto"] = (bool)sReleaseAuto;
+  doc["checked"] = (uint32_t)sReleaseAt;
+  String out;
+  serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
+// /phone?e=mine (the button on the page), e=forget, or a signal from the app on the phone, see phone.h.
+void handlePhone() {
+  uint32_t ip = (uint32_t)server.client().remoteIP();
+  String e = server.arg("e");
+  if (e.length()) {
+    String text;
+    if (e == "mine" && server.method() == HTTP_POST) {
+      text = phoneLearn(ip) ? "Pogo knows this phone now" : "Not found on the Wi-Fi, press again";
+    } else if (e == "forget" && server.method() == HTTP_POST) {
+      phoneForget();
+      text = "Phone forgotten";
+    } else {
+      text = phoneEvent(e, server.arg("n"), server.arg("app"));
+      if (text.length()) phoneHeard(ip);
+    }
+    server.send(text.length() ? 200 : 400, "text/plain", text.length() ? text : "unknown signal");
+    return;
+  }
+  phoneHeard(ip);                               // the page is open on the phone
+  uint32_t now = upSeconds();
+  JsonDocument doc;
+  doc["known"] = sPhone.ip != 0;
+  doc["home"] = sPhoneHomeAt != 0;
+  if (sPhoneSeenAt) doc["seenAgo"] = now - sPhoneSeenAt;
+  doc["call"] = sPhoneCall;
+  if (sPhoneBatteryAt) { doc["battery"] = sPhoneBattery; doc["batteryAgo"] = now - sPhoneBatteryAt; }
+  if (sPhoneMessageAt) { doc["app"] = sPhoneApp; doc["messageAgo"] = now - sPhoneMessageAt; }
+  doc["address"] = WiFi.localIP().toString();   // for the app, when it cannot find pogo.local
+  doc["card"] = (bool)sSdIn;
+  if (sSdIn) { doc["cardMb"] = (uint32_t)sSdMb; doc["cardFree"] = (uint32_t)sSdFreeMb; doc["cardDay"] = sSdSaved; }
   String out;
   serializeJson(doc, out);
   server.send(200, "application/json", out);
@@ -872,6 +928,7 @@ void webTask(void* arg) {
     server.handleClient();
     trialCheck();
     updateLoop();
+    phoneLoop();
     // The internet time can arrive late, also while a Claude screen is open.
     if (!sClockValid && time(nullptr) > 1700000000) sClockValid = true;
     if (!restored && sClockValid) {
@@ -894,6 +951,8 @@ void startWebServer() {
   server.on("/focus", HTTP_ANY, handleFocus);
   server.on("/pc", HTTP_POST, handlePc);
   server.on("/home", HTTP_ANY, handleHome);
+  server.on("/update", HTTP_ANY, handleUpdate);
+  server.on("/phone", HTTP_ANY, handlePhone);
   server.on("/more.json", HTTP_GET, handleMore);
   server.on("/clear", HTTP_ANY, handleClear);
   server.on("/press", HTTP_POST, handlePress);
@@ -910,6 +969,9 @@ void showIdentityCard();
 void setup() {
   Serial.begin(115200);
   trialBegin();
+  keysLoad();
+  releaseLoad();
+  phoneLoad();
 
   touchBegin(touchPin);
   dht.begin();

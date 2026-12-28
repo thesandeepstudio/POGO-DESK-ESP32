@@ -67,6 +67,25 @@ const char kWebPage[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <h2>Do something</h2>
 <div class="g" id="do"></div>
 
+<h2>New versions</h2>
+<p>Pogo looks on GitHub every 6 hours. It only takes versions signed on your PC.</p>
+<button id="upnow" class="big">Look for a new version now</button>
+<div class="g"><button id="upauto">Install by itself: --</button></div>
+<dl>
+  <dt>On Pogo</dt><dd id="upver">--</dd>
+  <dt>State</dt><dd id="upstate">--</dd>
+</dl>
+
+<h2>Your phone</h2>
+<p>Open this page on your phone and press the button once. Then Pogo knows when you are home.</p>
+<button id="mine" class="big">This is my phone</button>
+<dl>
+  <dt>Phone</dt><dd id="phhome">--</dd>
+  <dt>Last signal</dt><dd id="phlast">--</dd>
+  <dt>Pogo's address</dt><dd id="phaddr">--</dd>
+  <dt>SD card</dt><dd id="sd">--</dd>
+</dl>
+
 <h2>Pogo now</h2>
 <dl>
   <dt>Happiness</dt><dd id="happy">--</dd>
@@ -111,7 +130,7 @@ async function call(url, button) {
   try {
     const r = await fetch(url, { method: 'POST' }), text = await r.text();
     if (!r.ok) throw 0;
-    document.querySelectorAll('button.on').forEach(b => b.classList.remove('on'));
+    document.querySelectorAll('button.on:not(#upauto)').forEach(b => b.classList.remove('on'));
     if (button) button.classList.add('on');
     say(text === 'ok' ? 'Showing: ' + button.textContent : text);
     return true;
@@ -140,6 +159,33 @@ $('all').onclick = async () => {
   }
   stop();
 };
+$('upnow').onclick = async () => { try { await fetch('/update?do=now', { method: 'POST' }); say('Looking on GitHub...'); } catch (e) { say('Pogo did not answer. Same Wi-Fi?'); } more(); };
+$('upauto').onclick = async () => {
+  try { await fetch('/update?auto=' + ($('upauto').classList.contains('on') ? 0 : 1), { method: 'POST' }); } catch (e) { say('Pogo did not answer. Same Wi-Fi?'); }
+  more();
+};
+$('mine').onclick = async () => { await call('/phone?e=mine', null); more(); };
+const ago = s => s < 90 ? 'just now' : s < 5400 ? Math.round(s / 60) + ' min ago' : Math.round(s / 3600) + ' h ago';
+async function more() {
+  try {
+    const u = await (await fetch('/update')).json(), p = await (await fetch('/phone')).json();
+    $('upauto').textContent = 'Install by itself: ' + (u.auto ? 'on' : 'off');
+    $('upauto').classList.toggle('on', u.auto);
+    $('upver').textContent = 'Version ' + u.version;
+    $('upstate').textContent = u.state + (u.newest > u.version && u.notes ? ' (' + u.newest + ': ' + u.notes + ')' : '');
+    $('phhome').textContent = !p.known ? 'Not known yet' : p.home ? 'Home' : p.seenAgo === undefined ? 'Not seen yet' : 'Away, seen ' + ago(p.seenAgo);
+    const last = [];
+    if (p.call) last.push([0, 'Someone is calling']);
+    if (p.battery !== undefined) last.push([p.batteryAgo, 'Battery ' + p.battery + '%']);
+    if (p.app !== undefined) last.push([p.messageAgo, 'Message: ' + (p.app || 'phone')]);
+    last.sort((a, b) => a[0] - b[0]);
+    $('phlast').textContent = last.length ? last[0][1] + ', ' + ago(last[0][0]) : 'None yet';
+    $('phaddr').textContent = p.address;
+    $('sd').textContent = p.card ? p.cardMb + ' MB, ' + p.cardFree + ' MB free' + (p.cardDay ? ', saved ' + p.cardDay : '') : 'Not found';
+  } catch (e) { /* the line at the top already says that Pogo is not answering */ }
+}
+more();
+setInterval(more, 5000);
 async function refresh() {
   try {
     const c = await (await fetch('/claude')).json(), s = await (await fetch('/stats.json')).json(),

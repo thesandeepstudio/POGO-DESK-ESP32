@@ -6,3 +6,4 @@
 include/secrets.h
 include/ota_password.h
 include/new_wifi.h
+private/

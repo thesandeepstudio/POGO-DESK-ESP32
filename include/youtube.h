@@ -222,6 +222,8 @@ static YtWeek ytWeekNow() {
 
 static bool weatherFetch();      // in weather.h
 static bool channelFetch();      // in channel.h
+static void releaseLoop();       // in github_update.h
+static void sdLoop();            // in sd_card.h
 
 // Reads the videos every 15 minutes the weather every 30
 // and the channel page every hour.
@@ -233,6 +235,8 @@ static void ytTask(void* arg) {
     if ((int32_t)(millis() - videoAt) >= 0) videoAt = millis() + (ytFetch() ? YT_EVERY_MS : 120000);
     if ((int32_t)(millis() - weatherAt) >= 0) weatherAt = millis() + (weatherFetch() ? 30UL * 60000UL : 120000);
     if ((int32_t)(millis() - channelAt) >= 0) channelAt = millis() + (channelFetch() ? 3600000UL : 600000UL);
+    releaseLoop();
+    sdLoop();
     delay(2000);
   }
 }
