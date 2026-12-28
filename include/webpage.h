@@ -119,7 +119,8 @@ const groups = {
     ['Limit is low',card('low')],['Room too cold',card('cold')],
     ['Room too hot',card('hot')],['Video goal party',card('goal')],['Subscriber party',card('subsparty')],['Level up',card('levelup')],['Happy New Year',card('newyear')],['Limit is full again',card('limitfull')],['New subscriber',card('newsub')],
     ['Umbrella tomorrow',card('umbrella')],['Wi-Fi is gone',card('nowifi')],['Sunset soon',card('sunset')],
-    ['PC is gone',card('pcgone')],['PC is back',card('pcback')]],
+    ['PC is gone',card('pcgone')],['PC is back',card('pcback')],
+    ['Welcome home',card('welcome')]],
   do: [['Focus timer on / off','/focus?q=1','skip'],['Clear "done" or "needs you"','/clear?q=1','skip'],
     ['Test Home mode on / off','/home?q=1','skip']]
 };

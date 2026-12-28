@@ -10,7 +10,8 @@ enum Card : uint8_t { CARD_NONE, CARD_SLEEP, CARD_CHANNEL, CARD_LIMITS, CARD_LOW
                       CARD_LIMITFULL, CARD_NEWSUB, CARD_UMBRELLA, CARD_NOWIFI, CARD_SUNSET,   // moments.h
                       CARD_TEA, CARD_PLANT, CARD_MOMO, CARD_BUTTERFLY, CARD_MUSIC, CARD_BOOK,   // day_scenes.h
                       CARD_FUNNY, CARD_GARDEN, CARD_FISH, CARD_BUILDING, CARD_COUNTER, CARD_STADIUM,
-                      CARD_TREE, CARD_CAT, CARD_MOON, CARD_BIRD };   // ideas.h
+                      CARD_TREE, CARD_CAT, CARD_MOON, CARD_BIRD,   // ideas.h
+                      CARD_WELCOME, CARD_PHONELOW, CARD_CALL, CARD_MESSAGE };   // phone_scenes.h
 const char* const kCardNames[] = {"none", "sleep", "channel", "limits", "low", "break", "goal", "pet", "love",
                                   "weather", "morning", "focus", "day", "cold", "hot", "countdown",
                                   "subs", "subsparty", "sun", "level", "levelup", "newyear",
@@ -19,7 +20,8 @@ const char* const kCardNames[] = {"none", "sleep", "channel", "limits", "low", "
                                   "limitfull", "newsub", "umbrella", "nowifi", "sunset",
                                   "tea", "plant", "momo", "butterfly", "music", "book",
                                   "funny", "garden", "fish", "building", "counter", "stadium",
-                                  "tree", "cat", "moon", "bird"};
+                                  "tree", "cat", "moon", "bird",
+                                  "welcome", "phonelow", "call", "message"};
 const int kCardCount = sizeof(kCardNames) / sizeof(kCardNames[0]);
 
 volatile uint8_t sCardAsked = CARD_NONE;   // /show?card=... asks for one
@@ -71,6 +73,8 @@ Card roomCard() {
 }
 
 bool lateDue();     // in night.h
+bool callDue();     // these two in phone_scenes.h
+Card phoneDue();
 bool limitFullDue(), umbrellaDue(), sunsetDue(), wifiGone();   // in moments.h
 
 int hourNow() {
@@ -84,7 +88,10 @@ Card cardDue() {
   if (sCardAsked != CARD_NONE) return (Card)sCardAsked;
   if (demoOn()) return CARD_NONE;
   if (claudeView().state == CL_WAITING) return CARD_NONE;   // that is more important
+  if (callDue()) return CARD_CALL;                          // also at night and in focus time
   if (sFocusOn) return CARD_NONE;
+  Card phone = phoneDue();
+  if (phone != CARD_NONE) return phone;
   if (pcJustBack() && !isSleepZone()) return CARD_PCBACK;
   if (pcJustGone() && !isSleepZone()) return CARD_PCGONE;
   if (isNewYear() && sNewYearDay != dayNumber()) return CARD_NEWYEAR;   // from midnight
@@ -726,6 +733,7 @@ void drawPcGoneCard(TFT_eSprite& c, uint32_t e) {
 #include "day_scenes.h"
 #include "moments.h"
 #include "ideas.h"
+#include "phone_scenes.h"
 
 void showCard(Card card, uint32_t howLong, bool urgent) {
   TFT_eSprite c(&tft);
@@ -778,6 +786,7 @@ void showCard(Card card, uint32_t howLong, bool urgent) {
   if (isMoment(card)) momentPalette(card, palette);
   if (isDayScene(card)) dayPalette(card, palette);
   if (isIdea(card)) ideaPalette(card, palette);
+  if (isPhoneCard(card)) phonePalette(card, palette);
   c.createPalette(palette, 16);
 
   uint32_t minutes = sBreakMinutes ? sBreakMinutes : 90;
@@ -807,6 +816,7 @@ void showCard(Card card, uint32_t howLong, bool urgent) {
     if (card == CARD_FOCUS && !asked && !sFocusOn) break;
     if (isDayScene(card) && !sCardTest && isSleepZone()) break;   // 22:00
     if (card == CARD_NOWIFI && !sCardTest && !wifiGone()) break;   // it is back
+    if (card == CARD_CALL && !sCardTest && !sPhoneCall) break;      // answered or over
     uint32_t t = millis();
     c.fillSprite(M_BG);
     switch (card) {
@@ -837,6 +847,7 @@ void showCard(Card card, uint32_t howLong, bool urgent) {
                else if (isMoment(card)) drawMoment(c, card, t - start);
                else if (isDayScene(card)) drawDayScene(c, card, t - start);
                else if (isIdea(card)) drawIdea(c, card, t - start);
+               else if (isPhoneCard(card)) drawPhoneCard(c, card, t - start);
                break;
     }
     c.pushSprite(0, 0);
@@ -854,11 +865,13 @@ bool showDueCard() {
   sCardAsked = CARD_NONE;        // a new wish during this card is kept
   bool once = card == CARD_MORNING || card == CARD_DAY;
   sCardTest = asked;
-  showCard(card, card == CARD_PCBACK || card == CARD_PCGONE ? PC_CARD_MS : asked ? 10000 : once ? 300000 : card == CARD_NEWYEAR ? 60000 : card == CARD_BREAK ? 30000 : 15000, true);
+  PhoneNow phone = phoneNow();
+  showCard(card, isPhoneCard(card) && !(asked && card == CARD_CALL) ? phoneCardMs(card) : card == CARD_PCBACK || card == CARD_PCGONE ? PC_CARD_MS : asked ? 10000 : once ? 300000 : card == CARD_NEWYEAR ? 60000 : card == CARD_BREAK ? 30000 : 15000, true);
   sCardTest = false;
   // Only now it counts as seen. A chat that needs you may have cut it short.
   if (asked) return true;
-  if (card == CARD_LOW) sLowWarned = lowKey(lowLimit());
+  if (isPhoneCard(card)) phoneDone(card, phone);
+  else if (card == CARD_LOW) sLowWarned = lowKey(lowLimit());
   else if (card == CARD_BREAK) sBreakMinutes = 0;
   else if (card == CARD_GOAL) sYtParty = -1;
   else if (card == CARD_SUBSPARTY) sSubsParty = false;

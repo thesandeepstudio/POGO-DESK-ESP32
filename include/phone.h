@@ -13,15 +13,17 @@
 #include <lwip/tcpip.h>
 
 const uint32_t PHONE_LOOK_MS = 30000;
+const uint32_t PHONE_WELCOME_SEC = 3600;       // away this long = "Welcome home!"
 const uint32_t PHONE_AWAY_SEC = 15 * 60;       // a sleeping phone can be quiet for some minutes
 
 struct PhoneSaved { uint32_t ip; uint8_t mac[6]; };
 static PhoneSaved sPhone = {};                 // ip 0 = no phone yet
 static volatile uint32_t sPhoneSeenAt = 0;     // upSeconds(), 0 = not seen since the start
+static volatile uint32_t sPhoneWelcomeAt = 0;  // came home after an hour or more, 0 = said already
 static volatile uint32_t sPhoneHomeAt = 0;     // when it came home, 0 = away or not known
-static int sPhoneBattery = -1;                 // the last low battery signal
-static bool sPhoneCall = false;
-static uint32_t sPhoneCallAt = 0, sPhoneBatteryAt = 0, sPhoneMessageAt = 0;
+static volatile int sPhoneBattery = -1;                 // the last low battery signal
+static volatile bool sPhoneCall = false;
+static volatile uint32_t sPhoneCallAt = 0, sPhoneBatteryAt = 0, sPhoneMessageAt = 0;
 static char sPhoneApp[21] = "";
 
 constexpr bool phoneAway(uint32_t now, uint32_t seen) { return !seen || now - seen >= PHONE_AWAY_SEC; }
@@ -44,6 +46,7 @@ static void phoneSave() {
 static void phoneSeen() {
   uint32_t now = max<uint32_t>(upSeconds(), 1);
   if (phoneAway(now, sPhoneSeenAt)) sPhoneHomeAt = now;
+  if (now - sPhoneSeenAt >= PHONE_WELCOME_SEC) sPhoneWelcomeAt = now;   // never seen = away since the start
   sPhoneSeenAt = now;
 }
 
@@ -83,7 +86,8 @@ static bool phoneLearn(uint32_t ip) {
   if (!phoneFind(ip, p.mac, false)) return false;
   sPhone = p;
   phoneSave();
-  phoneSeen();
+  sPhoneSeenAt = max<uint32_t>(upSeconds(), 1);  // you are here already, no "Welcome home!"
+  sPhoneHomeAt = sPhoneSeenAt;
   return true;
 }
 
@@ -103,7 +107,11 @@ static void phoneHeard(uint32_t ip) {
 
 static void phoneLoop() {                      // web task
   static uint32_t lookAt = 0;
-  if (!sPhone.ip || WiFi.status() != WL_CONNECTED) return;
+  if (!sPhone.ip) return;
+  if (WiFi.status() != WL_CONNECTED) {         // Pogo cannot look now: that is not "away"
+    if (sPhoneHomeAt) sPhoneSeenAt = max<uint32_t>(upSeconds(), 1);
+    return;
+  }
   if (millis() - lookAt >= PHONE_LOOK_MS) {
     lookAt = millis();
     uint8_t mac[6];
