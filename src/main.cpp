@@ -612,6 +612,10 @@ void handleRoot() {
   server.send_P(200, "text/html", kWebPage);
 }
 
+void handleQr() {                               // opened by the QR code on the screen
+  server.send_P(200, "text/html", kQrPage);
+}
+
 void handleStatsJSON() {
   struct tm timeinfo;
   bool haveTime = getLocalTime(&timeinfo, 0);
@@ -822,10 +826,11 @@ void handlePhone() {
     server.send(text.length() ? 200 : 400, "text/plain", text.length() ? text : "unknown signal");
     return;
   }
-  phoneHeard(ip);                               // the page is open on the phone
+  bool you = phoneHeard(ip);                    // the page is open on the phone
   uint32_t now = upSeconds();
   JsonDocument doc;
   doc["known"] = sPhone.ip != 0;
+  doc["you"] = you;                             // asked by your phone itself
   doc["home"] = sPhoneHomeAt != 0;
   if (sPhoneSeenAt) doc["seenAgo"] = now - sPhoneSeenAt;
   doc["call"] = sPhoneCall;
@@ -953,6 +958,7 @@ void startWebServer() {
   server.on("/home", HTTP_ANY, handleHome);
   server.on("/update", HTTP_ANY, handleUpdate);
   server.on("/phone", HTTP_ANY, handlePhone);
+  server.on("/qr", HTTP_GET, handleQr);
   server.on("/more.json", HTTP_GET, handleMore);
   server.on("/clear", HTTP_ANY, handleClear);
   server.on("/press", HTTP_POST, handlePress);

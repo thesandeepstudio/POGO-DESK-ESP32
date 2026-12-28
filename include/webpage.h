@@ -77,7 +77,8 @@ const char kWebPage[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 </dl>
 
 <h2>Your phone</h2>
-<p>Open this page on your phone and press the button once. Then Pogo knows when you are home.</p>
+<p>Show the QR code on Pogo, scan it with your phone and press the button there once. Then Pogo knows when you are home.</p>
+<button id="qr" class="big">Show QR code</button>
 <button id="mine" class="big">This is my phone</button>
 <dl>
   <dt>Phone</dt><dd id="phhome">--</dd>
@@ -165,6 +166,7 @@ $('upauto').onclick = async () => {
   try { await fetch('/update?auto=' + ($('upauto').classList.contains('on') ? 0 : 1), { method: 'POST' }); } catch (e) { say('Pogo did not answer. Same Wi-Fi?'); }
   more();
 };
+$('qr').onclick = () => { stop(); call('/show?card=qr', $('qr')); };
 $('mine').onclick = async () => { await call('/phone?e=mine', null); more(); };
 const ago = s => s < 90 ? 'just now' : s < 5400 ? Math.round(s / 60) + ' min ago' : Math.round(s / 3600) + ' h ago';
 async function more() {
@@ -200,6 +202,55 @@ async function refresh() {
   setTimeout(refresh, 2500);
 }
 refresh();
+</script>
+</body>
+</html>
+)rawliteral";
+
+// The page behind the QR code: one button.
+const char kQrPage[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect to Pogo</title>
+<style>
+  :root { --bg:#F0EEE6; --card:#FAF9F5; --ink:#141413; --soft:#6B6962; --line:#DAD7CB; --orange:#B4532F; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#1B1B1A; --card:#262624; --ink:#F0EEE6; --soft:#A8A599; --line:#3E3D39; --orange:#E08A6B; } }
+  * { box-sizing:border-box; }
+  body { margin:0; font:18px/1.4 system-ui, sans-serif; background:var(--bg); color:var(--ink); }
+  main { max-width:420px; margin:0 auto; padding:48px 20px; }
+  h1 { font-size:28px; margin:0 0 8px; }
+  p { color:var(--soft); margin:0 0 24px; }
+  button { width:100%; min-height:80px; font:600 22px system-ui, sans-serif; color:var(--ink); background:var(--card);
+           border:2px solid var(--orange); border-radius:16px; cursor:pointer; touch-action:manipulation; }
+  button:active { transform:scale(.98); }
+  button:focus-visible { outline:3px solid var(--orange); outline-offset:3px; }
+  a { display:block; margin-top:20px; padding:12px 0; color:var(--orange); }
+</style>
+</head>
+<body>
+<main>
+<h1 id="title">Hello, phone!</h1>
+<p id="text" role="status">Press the button once. Then Pogo knows when you are home.</p>
+<button id="mine">This is my phone</button>
+<a href="/">All of Pogo's screens and buttons</a>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const show = (title, text) => { $('title').textContent = title; $('text').textContent = text; };
+const look = async () => (await fetch('/phone')).json();
+const yes = () => show('Connected!', 'Pogo knows this phone. There is nothing more to do.');
+$('mine').onclick = async () => {
+  try {
+    const r = await fetch('/phone?e=mine', { method: 'POST' }), text = await r.text();
+    if ((await look()).you) yes(); else show('Not yet', text);
+  } catch (e) { show('Not yet', 'Pogo did not answer. Is your phone on the home Wi-Fi?'); }
+};
+look().then(p => {
+  if (p.you) yes();
+  else if (p.known) show('Hello, phone!', 'Pogo already knows another phone. Press the button to use this one instead.');
+}).catch(() => {});
 </script>
 </body>
 </html>

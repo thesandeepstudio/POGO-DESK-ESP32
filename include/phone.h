@@ -20,6 +20,7 @@ struct PhoneSaved { uint32_t ip; uint8_t mac[6]; };
 static PhoneSaved sPhone = {};                 // ip 0 = no phone yet
 static volatile uint32_t sPhoneSeenAt = 0;     // upSeconds(), 0 = not seen since the start
 static volatile uint32_t sPhoneWelcomeAt = 0;  // came home after an hour or more, 0 = said already
+static volatile uint32_t sPhoneLearnedAt = 0;  // millis(), the button was pressed: "Connected!"
 static volatile uint32_t sPhoneHomeAt = 0;     // when it came home, 0 = away or not known
 static volatile int sPhoneBattery = -1;                 // the last low battery signal
 static volatile bool sPhoneCall = false;
@@ -88,6 +89,7 @@ static bool phoneLearn(uint32_t ip) {
   phoneSave();
   sPhoneSeenAt = max<uint32_t>(upSeconds(), 1);  // you are here already, no "Welcome home!"
   sPhoneHomeAt = sPhoneSeenAt;
+  sPhoneLearnedAt = max<uint32_t>(millis(), 1);
   return true;
 }
 
@@ -98,11 +100,13 @@ static void phoneForget() {
 }
 
 // Every message from the phone: it is home, and maybe it has a new address.
-static void phoneHeard(uint32_t ip) {
+// true = it was your phone.
+static bool phoneHeard(uint32_t ip) {
   uint8_t mac[6];
-  if (!sPhone.ip || !phoneFind(ip, mac, false) || memcmp(mac, sPhone.mac, 6) != 0) return;
+  if (!sPhone.ip || !phoneFind(ip, mac, false) || memcmp(mac, sPhone.mac, 6) != 0) return false;
   if (ip != sPhone.ip) { sPhone.ip = ip; phoneSave(); }
   phoneSeen();
+  return true;
 }
 
 static void phoneLoop() {                      // web task

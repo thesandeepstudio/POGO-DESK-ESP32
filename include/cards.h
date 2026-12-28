@@ -11,7 +11,8 @@ enum Card : uint8_t { CARD_NONE, CARD_SLEEP, CARD_CHANNEL, CARD_LIMITS, CARD_LOW
                       CARD_TEA, CARD_PLANT, CARD_MOMO, CARD_BUTTERFLY, CARD_MUSIC, CARD_BOOK,   // day_scenes.h
                       CARD_FUNNY, CARD_GARDEN, CARD_FISH, CARD_BUILDING, CARD_COUNTER, CARD_STADIUM,
                       CARD_TREE, CARD_CAT, CARD_MOON, CARD_BIRD,   // ideas.h
-                      CARD_WELCOME, CARD_PHONELOW, CARD_CALL, CARD_MESSAGE };   // phone_scenes.h
+                      CARD_WELCOME, CARD_PHONELOW, CARD_CALL, CARD_MESSAGE,   // phone_scenes.h
+                      CARD_QR };   // qr_card.h
 const char* const kCardNames[] = {"none", "sleep", "channel", "limits", "low", "break", "goal", "pet", "love",
                                   "weather", "morning", "focus", "day", "cold", "hot", "countdown",
                                   "subs", "subsparty", "sun", "level", "levelup", "newyear",
@@ -21,7 +22,7 @@ const char* const kCardNames[] = {"none", "sleep", "channel", "limits", "low", "
                                   "tea", "plant", "momo", "butterfly", "music", "book",
                                   "funny", "garden", "fish", "building", "counter", "stadium",
                                   "tree", "cat", "moon", "bird",
-                                  "welcome", "phonelow", "call", "message"};
+                                  "welcome", "phonelow", "call", "message", "qr"};
 const int kCardCount = sizeof(kCardNames) / sizeof(kCardNames[0]);
 
 volatile uint8_t sCardAsked = CARD_NONE;   // /show?card=... asks for one
@@ -73,6 +74,7 @@ Card roomCard() {
 }
 
 bool lateDue();     // in night.h
+bool qrDue(), qrLearned();   // in qr_card.h
 bool callDue();     // these two in phone_scenes.h
 Card phoneDue();
 bool limitFullDue(), umbrellaDue(), sunsetDue(), wifiGone();   // in moments.h
@@ -88,6 +90,7 @@ Card cardDue() {
   if (sCardAsked != CARD_NONE) return (Card)sCardAsked;
   if (demoOn()) return CARD_NONE;
   if (claudeView().state == CL_WAITING) return CARD_NONE;   // that is more important
+  if (qrLearned()) return CARD_QR;                          // "Connected!"
   if (callDue()) return CARD_CALL;                          // also at night and in focus time
   if (sFocusOn) return CARD_NONE;
   Card phone = phoneDue();
@@ -111,6 +114,7 @@ Card cardDue() {
     if (hour < 11 && sMorningDay != dayNumber() && claudeView().state == CL_IDLE) return CARD_MORNING;
     if (hour == 21 && sEveningDay != dayNumber() && claudeView().state == CL_IDLE) return CARD_DAY;
     Card room = roomCard();
+    if (room == CARD_NONE && qrDue()) return CARD_QR;
     return room == CARD_NONE && noWifi ? CARD_NOWIFI : room;
   }
   return CARD_NONE;
@@ -734,6 +738,7 @@ void drawPcGoneCard(TFT_eSprite& c, uint32_t e) {
 #include "moments.h"
 #include "ideas.h"
 #include "phone_scenes.h"
+#include "qr_card.h"
 
 void showCard(Card card, uint32_t howLong, bool urgent) {
   TFT_eSprite c(&tft);
@@ -787,6 +792,7 @@ void showCard(Card card, uint32_t howLong, bool urgent) {
   if (isDayScene(card)) dayPalette(card, palette);
   if (isIdea(card)) ideaPalette(card, palette);
   if (isPhoneCard(card)) phonePalette(card, palette);
+  if (card == CARD_QR) { qrPalette(palette); qrMake(); }
   c.createPalette(palette, 16);
 
   uint32_t minutes = sBreakMinutes ? sBreakMinutes : 90;
@@ -804,7 +810,7 @@ void showCard(Card card, uint32_t howLong, bool urgent) {
   sCardTakesTap = urgent;
   sCardTap = false;
   uint32_t start = millis(), demo = sDemoAt;
-  while (millis() - start < howLong && !touchActionPending() && !sCardTap) {
+  while ((millis() - start < howLong || (card == CARD_QR && sQrDoneAt)) && !touchActionPending() && !sCardTap) {
     handleTouch();
     tickHappiness();
     readSensors();
@@ -817,6 +823,7 @@ void showCard(Card card, uint32_t howLong, bool urgent) {
     if (isDayScene(card) && !sCardTest && isSleepZone()) break;   // 22:00
     if (card == CARD_NOWIFI && !sCardTest && !wifiGone()) break;   // it is back
     if (card == CARD_CALL && !sCardTest && !sPhoneCall) break;      // answered or over
+    if (card == CARD_QR && !qrLearned() && qrOver()) break;
     uint32_t t = millis();
     c.fillSprite(M_BG);
     switch (card) {
@@ -848,6 +855,7 @@ void showCard(Card card, uint32_t howLong, bool urgent) {
                else if (isDayScene(card)) drawDayScene(c, card, t - start);
                else if (isIdea(card)) drawIdea(c, card, t - start);
                else if (isPhoneCard(card)) drawPhoneCard(c, card, t - start);
+               else if (card == CARD_QR) drawQrCard(c, t - start);
                break;
     }
     c.pushSprite(0, 0);
@@ -866,11 +874,13 @@ bool showDueCard() {
   bool once = card == CARD_MORNING || card == CARD_DAY;
   sCardTest = asked;
   PhoneNow phone = phoneNow();
-  showCard(card, isPhoneCard(card) && !(asked && card == CARD_CALL) ? phoneCardMs(card) : card == CARD_PCBACK || card == CARD_PCGONE ? PC_CARD_MS : asked ? 10000 : once ? 300000 : card == CARD_NEWYEAR ? 60000 : card == CARD_BREAK ? 30000 : 15000, true);
+  showCard(card, card == CARD_QR ? QR_CARD_MS : isPhoneCard(card) && !(asked && card == CARD_CALL) ? phoneCardMs(card) : card == CARD_PCBACK || card == CARD_PCGONE ? PC_CARD_MS : asked ? 10000 : once ? 300000 : card == CARD_NEWYEAR ? 60000 : card == CARD_BREAK ? 30000 : 15000, true);
   sCardTest = false;
+  if (card == CARD_QR) sQrShownAt = max<uint32_t>(millis(), 1);   // also after the button
   // Only now it counts as seen. A chat that needs you may have cut it short.
   if (asked) return true;
-  if (isPhoneCard(card)) phoneDone(card, phone);
+  if (card == CARD_QR) {}
+  else if (isPhoneCard(card)) phoneDone(card, phone);
   else if (card == CARD_LOW) sLowWarned = lowKey(lowLimit());
   else if (card == CARD_BREAK) sBreakMinutes = 0;
   else if (card == CARD_GOAL) sYtParty = -1;
