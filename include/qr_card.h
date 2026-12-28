@@ -15,7 +15,7 @@ int sQrSize = 0;                               // 0 = no code
 bool qrLearned() { return sPhoneLearnedAt && millis() - sPhoneLearnedAt < 10000; }   // the button was pressed
 
 bool qrDue() {
-  return !sPhone.ip && WiFi.status() == WL_CONNECTED && claudeView().state == CL_IDLE &&
+  return !sPhone.ip && WiFi.status() == WL_CONNECTED &&
          (!sQrShownAt || millis() - sQrShownAt >= QR_EVERY_MS);
 }
 
