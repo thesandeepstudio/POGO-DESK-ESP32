@@ -1,7 +1,7 @@
 {
- "version": 2,
- "size": 1258608,
- "sha256": "766d616ddcdfd7ef5b6dc1ca7f484d921b9e60046faa38ac0d1789af8b101d51",
- "notes": "Updates from GitHub, phone link, SD card",
- "sig": "MEUCIGTM6GQ03cZSheKOMz7aBMGvlj2x0iA+dWE0TRYnxPwRAiEA6Rh2rfZWlpG3xeeG+SP8uTjMUhbGAtEtcvSib4+13Zo="
+ "version": 3,
+ "size": 1264672,
+ "sha256": "612a52b309e7f48b6bdee10bcac159160c3608cc52f0ce19c01eedd71d1196fb",
+ "notes": "Welcome home screen",
+ "sig": "MEQCIEeiAC+8+QkTb087YGd/cYsKI1D59BzaLuYEb2CWeiRcAiBz/+/oR/Z/Fz5aCXL9J6z7W/PyIaFVqDz8pPGmqiRtgA=="
 }
