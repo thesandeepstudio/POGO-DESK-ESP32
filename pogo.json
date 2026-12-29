@@ -1,7 +1,7 @@
 {
- "version": 4,
- "size": 1277856,
- "sha256": "ab0c6719bc3dc807c36238b00773add1c57b7c3ef0e2def874c3274915ca3490",
- "notes": "QR code to connect your phone",
- "sig": "MEUCIQDrdCYkKRu5DQMG0BSHZmjHoecoGIO7uLmSwrUsUYoaAAIgZ+hrx7XV10bNzeCGy0l7xIxUQoLDUzu/4skDoQF/Chc="
+ "version": 5,
+ "size": 1294656,
+ "sha256": "0db74c9ecf837d1e1bf4e21453575a6b19ef751f5ce8533200a394f6a29228c0",
+ "notes": "Hand wave and 6 new room screens",
+ "sig": "MEYCIQDANf9dgeBesnpuoTJrZfqqh8xdH4ngGzTzBnRfVVdBbgIhAN5N3pJ2XC5X0l1FNTgOkjA/Za/igElV4nS3ljeQ8waO"
 }
