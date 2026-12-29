@@ -12,7 +12,8 @@ enum Card : uint8_t { CARD_NONE, CARD_SLEEP, CARD_CHANNEL, CARD_LIMITS, CARD_LOW
                       CARD_FUNNY, CARD_GARDEN, CARD_FISH, CARD_BUILDING, CARD_COUNTER, CARD_STADIUM,
                       CARD_TREE, CARD_CAT, CARD_MOON, CARD_BIRD,   // ideas.h
                       CARD_WELCOME, CARD_PHONELOW, CARD_CALL, CARD_MESSAGE,   // phone_scenes.h
-                      CARD_QR };   // qr_card.h
+                      CARD_QR,   // qr_card.h
+                      CARD_ROOMOUT, CARD_WEAR, CARD_DRY, CARD_FOG, CARD_ROOMWEEK, CARD_WINDOW };   // room_scenes.h
 const char* const kCardNames[] = {"none", "sleep", "channel", "limits", "low", "break", "goal", "pet", "love",
                                   "weather", "morning", "focus", "day", "cold", "hot", "countdown",
                                   "subs", "subsparty", "sun", "level", "levelup", "newyear",
@@ -22,7 +23,8 @@ const char* const kCardNames[] = {"none", "sleep", "channel", "limits", "low", "
                                   "tea", "plant", "momo", "butterfly", "music", "book",
                                   "funny", "garden", "fish", "building", "counter", "stadium",
                                   "tree", "cat", "moon", "bird",
-                                  "welcome", "phonelow", "call", "message", "qr"};
+                                  "welcome", "phonelow", "call", "message", "qr",
+                                  "roomout", "wear", "dry", "fog", "roomweek", "window"};
 const int kCardCount = sizeof(kCardNames) / sizeof(kCardNames[0]);
 
 volatile uint8_t sCardAsked = CARD_NONE;   // /show?card=... asks for one
@@ -77,6 +79,7 @@ bool lateDue();     // in night.h
 bool qrDue(), qrLearned();   // in qr_card.h
 bool callDue();     // these two in phone_scenes.h
 Card phoneDue();
+Card airCard();     // in room_scenes.h
 bool limitFullDue(), umbrellaDue(), sunsetDue(), wifiGone();   // in moments.h
 
 int hourNow() {
@@ -114,6 +117,7 @@ Card cardDue() {
     if (hour < 11 && sMorningDay != dayNumber() && claudeView().state == CL_IDLE) return CARD_MORNING;
     if (hour == 21 && sEveningDay != dayNumber() && claudeView().state == CL_IDLE) return CARD_DAY;
     Card room = roomCard();
+    if (room == CARD_NONE) room = airCard();
     if (room == CARD_NONE && qrDue()) return CARD_QR;
     return room == CARD_NONE && noWifi ? CARD_NOWIFI : room;
   }
@@ -739,6 +743,21 @@ void drawPcGoneCard(TFT_eSprite& c, uint32_t e) {
 #include "ideas.h"
 #include "phone_scenes.h"
 #include "qr_card.h"
+#include "room_scenes.h"
+
+// For a check over the USB cable: the picture on screen, 4 bits a pixel.
+volatile bool sPictureWanted = false;
+void sendPicture(TFT_eSprite& c, Card card, const uint16_t* palette) {
+  Serial.printf("\nPIC %s", kCardNames[card]);
+  for (int i = 0; i < 16; i++) Serial.printf(" %04X", palette[i]);
+  const uint8_t* p = (const uint8_t*)c.getPointer();
+  char line[288];
+  for (int y = 0; y < 240; y++) {
+    for (int x = 0; x < 140; x++) sprintf(line + x * 2, "%02X", *p++);
+    Serial.printf("\nROW %d %s", y, line);
+  }
+  Serial.println("\nPICEND");
+}
 
 void showCard(Card card, uint32_t howLong, bool urgent) {
   TFT_eSprite c(&tft);
@@ -793,6 +812,8 @@ void showCard(Card card, uint32_t howLong, bool urgent) {
   if (isIdea(card)) ideaPalette(card, palette);
   if (isPhoneCard(card)) phonePalette(card, palette);
   if (card == CARD_QR) { qrPalette(palette); qrMake(); }
+  if (isRoomCard(card)) roomPalette(card, palette);
+  if (card == CARD_FOG) sFogWipes = 0;
   c.createPalette(palette, 16);
 
   uint32_t minutes = sBreakMinutes ? sBreakMinutes : 90;
@@ -856,9 +877,11 @@ void showCard(Card card, uint32_t howLong, bool urgent) {
                else if (isIdea(card)) drawIdea(c, card, t - start);
                else if (isPhoneCard(card)) drawPhoneCard(c, card, t - start);
                else if (card == CARD_QR) drawQrCard(c, t - start);
+               else if (isRoomCard(card)) drawRoomScene(c, card, t - start);
                break;
     }
     c.pushSprite(0, 0);
+    if (sPictureWanted) { sPictureWanted = false; sendPicture(c, card, palette); }
     delay(5);
   }
   c.deleteSprite();
@@ -874,7 +897,7 @@ bool showDueCard() {
   bool once = card == CARD_MORNING || card == CARD_DAY;
   sCardTest = asked;
   PhoneNow phone = phoneNow();
-  showCard(card, card == CARD_QR ? QR_CARD_MS : isPhoneCard(card) && !(asked && card == CARD_CALL) ? phoneCardMs(card) : card == CARD_PCBACK || card == CARD_PCGONE ? PC_CARD_MS : asked ? 10000 : once ? 300000 : card == CARD_NEWYEAR ? 60000 : card == CARD_BREAK ? 30000 : 15000, true);
+  showCard(card, card == CARD_QR ? QR_CARD_MS : isPhoneCard(card) && !(asked && card == CARD_CALL) ? phoneCardMs(card) : card == CARD_PCBACK || card == CARD_PCGONE ? PC_CARD_MS : asked ? 10000 : once ? 300000 : card == CARD_NEWYEAR ? 60000 : card == CARD_BREAK || card == CARD_FOG ? 30000 : 15000, true);
   sCardTest = false;
   if (card == CARD_QR) sQrShownAt = max<uint32_t>(millis(), 1);   // also after the button
   // Only now it counts as seen. A chat that needs you may have cut it short.
@@ -895,6 +918,7 @@ bool showDueCard() {
   else if (card == CARD_NOWIFI) {}       // comes again until Wi-Fi is back
   else if (card == CARD_PCGONE) sPcGoneShown = sPcSeenAt;
   else if (card == CARD_LATE) sLateShownAt = max<uint32_t>(millis(), 1);
+  else if (isRoomCard(card)) airDone(card);
   else if (once) onceDone(card == CARD_MORNING);
   else sRoomShownAt = millis();
   return true;
@@ -952,6 +976,7 @@ bool cardReady(Card card) {
   int days;
   if (isDayScene(card)) return dayFits(card, hourNow());
   if (isIdea(card)) return ideaReady(card);
+  if (isRoomCard(card)) return roomCardReady(card);
   switch (card) {
     case CARD_CHANNEL: return sChannel.goal && sYtKnown;
     case CARD_SUBS:    return sChannel.goal;
@@ -971,7 +996,7 @@ void showMixCard(Card card, uint32_t howLong) {
 
 // Every 2 minutes while Claude works, for a short time. The Claude screen has the limits.
 bool showExtraWhileWorking() {
-  static const Card turns[] = {CARD_SUN, CARD_CHANNEL, CARD_WEATHER, CARD_LEVEL, CARD_SUBS, CARD_COUNT};
+  static const Card turns[] = {CARD_SUN, CARD_CHANNEL, CARD_WEATHER, CARD_LEVEL, CARD_ROOMOUT, CARD_SUBS, CARD_COUNT};
   const size_t n = sizeof(turns) / sizeof(turns[0]);
   static uint8_t turn = 0;
   if (!extraDue()) return false;
@@ -993,7 +1018,8 @@ const uint32_t MIX_MS = 30000;
 const Card kMix[] = {CARD_SUN, CARD_CHANNEL, CARD_WEATHER, CARD_LEVEL, CARD_SUBS, CARD_LIMITS, CARD_COUNT,
                      CARD_TEA, CARD_PLANT, CARD_MOMO, CARD_BUTTERFLY, CARD_MUSIC, CARD_BOOK,
                      CARD_FUNNY, CARD_GARDEN, CARD_FISH, CARD_BUILDING, CARD_COUNTER, CARD_STADIUM,
-                     CARD_TREE, CARD_CAT, CARD_MOON, CARD_BIRD};
+                     CARD_TREE, CARD_CAT, CARD_MOON, CARD_BIRD,
+                     CARD_ROOMOUT, CARD_WEAR, CARD_ROOMWEEK};
 static_assert(sizeof(kCardNames) / sizeof(kCardNames[0]) <= 64, "one bit per card");
 
 Card nextMixCard() {

@@ -164,6 +164,8 @@ float streakBonus() {
 
 // --- Weather sensing ---
 
+void roomTick(), roomBegin();   // in room_scenes.h
+
 void readSensors() {
   unsigned long now = millis();
   if (lastDhtReadAt == 0 || now - lastDhtReadAt >= dhtIntervalMs) {
@@ -172,6 +174,7 @@ void readSensors() {
     float h = dht.readHumidity();
     if (!isnan(t)) { lastKnownTemp = t; sDhtOkAt = now; }
     if (!isnan(h)) lastKnownHum = h;
+    if (!isnan(t) && !isnan(h)) roomTick();
   }
   if (lastLdrReadAt == 0 || now - lastLdrReadAt >= ldrIntervalMs) {
     lastLdrReadAt = now;
@@ -544,6 +547,7 @@ void onTouchEdge(bool down, unsigned long at) {
 
 // A wave of the hand, without touching: close a message, or go to the next screen.
 void onWave() {
+  if (sCardNow == CARD_FOG && sFogWipes < 3) { sFogWipes = sFogWipes + 1; return; }   // wipe the glass
   if (sCardTakesTap) { sCardTap = true; return; }
   if (demoOn()) { claudeDismiss(); return; }
   ClaudeState state = claudeView().state;
@@ -902,6 +906,9 @@ void partsSerial() {
   while (Serial.available()) {
     int c = Serial.read();
     if (c == 's') sSdTest = true;
+    if (c == 'w') sHandWave = true;                    // a pretend wave
+    if (c == 'd') sPictureWanted = true;               // the card on screen as numbers
+    if (c >= '1' && c <= '6') sCardAsked = CARD_ROOMOUT + (c - '1');
     if (c != 'p') continue;
     Serial.printf("PARTS %s wifi %d rssi %d temp %.1f\n", partsText().c_str(), WiFi.status(), WiFi.RSSI(), lastKnownTemp);
   }
@@ -1047,6 +1054,7 @@ void setup() {
 
   touchBegin(touchPin);
   handBegin();
+  roomBegin();
   dht.begin();
   // Prime the DHT so Pogo and the web page have readings right away (first read is often NaN).
   for (int i = 0; i < 3 && isnan(lastKnownTemp); i++) {
