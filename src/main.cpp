@@ -9,6 +9,7 @@
 #include <ArduinoJson.h>
 
 #include "touch_input.h"
+#include "hand_wave.h"
 #include "claude_status.h"
 #include "youtube.h"
 #include "weather.h"
@@ -30,6 +31,7 @@ unsigned long lastLdrReadAt = 0;
 float lastKnownTemp = NAN;
 float lastKnownHum = NAN;
 float ldrSmoothed = -1.0f;
+volatile uint32_t sDhtOkAt = 0;    // millis() of the last good temperature
 
 
 // --- Network (network stays on for the web dashboard + sleepy zone clock) ---
@@ -168,7 +170,7 @@ void readSensors() {
     lastDhtReadAt = now;
     float t = dht.readTemperature();
     float h = dht.readHumidity();
-    if (!isnan(t)) lastKnownTemp = t;
+    if (!isnan(t)) { lastKnownTemp = t; sDhtOkAt = now; }
     if (!isnan(h)) lastKnownHum = h;
   }
   if (lastLdrReadAt == 0 || now - lastLdrReadAt >= ldrIntervalMs) {
@@ -540,12 +542,29 @@ void onTouchEdge(bool down, unsigned long at) {
   sPlayReaction = true;
 }
 
+// A wave of the hand, without touching: close a message, or go to the next screen.
+void onWave() {
+  if (sCardTakesTap) { sCardTap = true; return; }
+  if (demoOn()) { claudeDismiss(); return; }
+  ClaudeState state = claudeView().state;
+  if (!homeOn() && (state == CL_WAITING || state == CL_ERROR || state == CL_DONE)) { claudeDismiss(); return; }
+  if (sFocusOn) return;                       // the focus timer stays
+  if (sCardNow != CARD_NONE) sCardTap = true;
+  else sExtraAt = millis() - EXTRA_EVERY_MS;  // Claude works: one of the other screens now
+}
+
 bool touchActionPending() { return sUpdating || sPlayLove || sPlayReaction; }
 
 void handleTouch() {
   sScreenAt = max<uint32_t>(millis(), 1);
   TouchEdge edge;
   while (touchNext(edge)) onTouchEdge(edge.down, edge.at);
+  if (handWaved()) onWave();
+  if (handHeld() && !sCardTakesTap && !isSleepZone()) {
+    addHappiness(HAPPY_TAP_BOOST + streakBonus());
+    recordPet();
+    sPlayReaction = true;
+  }
 
   // Catch up with the pin in case an edge was dropped.
   onTouchEdge(digitalRead(touchPin) == HIGH, millis());
@@ -605,6 +624,7 @@ void ensureWiFi() {
 
 #include "webpage.h"
 #include "sd_card.h"
+#include "parts_check.h"
 
 WebServer server(80);
 
@@ -844,6 +864,49 @@ void handlePhone() {
   server.send(200, "application/json", out);
 }
 
+// GET /parts says what the parts check sees (0 = not found, 1 = found, 2 = works). POST on=1 or 0 is the switch.
+String partsText() {
+  Parts p = sParts;
+  JsonDocument doc;
+  doc["on"] = (bool)sPartsOn;
+  doc["screen"] = PARTS_SCREEN;
+  if (!sPartsOn) {
+    // Each wire with Pogo's own weak pull up and pull down: 1 and 0 = nothing is holding it.
+    doc["touchUp"] = partsPin(touchPin, INPUT_PULLUP);
+    doc["touchDown"] = partsPin(touchPin, INPUT_PULLDOWN);
+    doc["hand"] = digitalRead(HAND_PIN) == LOW;
+    doc["waves"] = (uint32_t)sHandCount;
+    doc["screenNow"] = kCardNames[sCardNow];
+    int noise;
+    doc["lightNow"] = partsLight(noise);
+    doc["lightNoise"] = noise;
+    doc["tempAgo"] = sDhtOkAt ? (int)((millis() - sDhtOkAt) / 1000) : -1;
+    doc["card"] = (bool)sSdIn;
+  }
+  if (sPartsOn) {
+    doc["temp"] = p.temp; doc["light"] = p.light; doc["touch"] = p.touch; doc["sd"] = p.sd; doc["hand"] = p.hand;
+    doc["lightNow"] = p.lightNow; doc["lightLow"] = p.lightLow; doc["lightHigh"] = p.lightHigh; doc["lightNoise"] = p.lightNoise;
+  }
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+void handleParts() {
+  if (server.method() == HTTP_POST) partsSwitch(server.arg("on") == "1");
+  server.send(200, "application/json", partsText());
+}
+
+// The same over the USB cable, for when the Wi-Fi is gone: send a p.
+void partsSerial() {
+  while (Serial.available()) {
+    int c = Serial.read();
+    if (c == 's') sSdTest = true;
+    if (c != 'p') continue;
+    Serial.printf("PARTS %s wifi %d rssi %d temp %.1f\n", partsText().c_str(), WiFi.status(), WiFi.RSSI(), lastKnownTemp);
+  }
+}
+
 // POST /pc: the PC script says every minute that the PC is on.
 void handlePc() {
   pcSign();
@@ -934,6 +997,7 @@ void webTask(void* arg) {
     trialCheck();
     updateLoop();
     phoneLoop();
+    partsSerial();
     // The internet time can arrive late, also while a Claude screen is open.
     if (!sClockValid && time(nullptr) > 1700000000) sClockValid = true;
     if (!restored && sClockValid) {
@@ -959,6 +1023,7 @@ void startWebServer() {
   server.on("/update", HTTP_ANY, handleUpdate);
   server.on("/phone", HTTP_ANY, handlePhone);
   server.on("/qr", HTTP_GET, handleQr);
+  server.on("/parts", HTTP_ANY, handleParts);
   server.on("/more.json", HTTP_GET, handleMore);
   server.on("/clear", HTTP_ANY, handleClear);
   server.on("/press", HTTP_POST, handlePress);
@@ -978,8 +1043,10 @@ void setup() {
   keysLoad();
   releaseLoad();
   phoneLoad();
+  partsLoad();
 
   touchBegin(touchPin);
+  handBegin();
   dht.begin();
   // Prime the DHT so Pogo and the web page have readings right away (first read is often NaN).
   for (int i = 0; i < 3 && isnan(lastKnownTemp); i++) {
@@ -990,7 +1057,7 @@ void setup() {
     if (isnan(t) || isnan(h)) delay(300);
   }
   lastDhtReadAt = millis();
-  analogSetPinAttenuation(ldrPin, ADC_0db);
+  analogSetPinAttenuation(ldrPin, ADC_11db);   // the whole range, 0 to 3.3 V
 
   tft.init();
   tft.setRotation(1);
@@ -1063,6 +1130,7 @@ void loop() {
     sLastClockRetry = now;
     ensureWiFi();
   }
+  if (showParts()) return;
 
   if (sPlayLove) {
     sPlayLove = false;

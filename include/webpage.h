@@ -67,6 +67,12 @@ const char kWebPage[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <h2>Do something</h2>
 <div class="g" id="do"></div>
 
+<div id="partsbox" hidden>
+<h2>Parts check</h2>
+<p>Pogo's screen says for each part if it is connected. It stays on after a restart until you switch it off.</p>
+<button id="parts" class="big">Parts check: --</button>
+</div>
+
 <h2>New versions</h2>
 <p>Pogo looks on GitHub every 6 hours. It only takes versions signed on your PC.</p>
 <button id="upnow" class="big">Look for a new version now</button>
@@ -132,7 +138,7 @@ async function call(url, button) {
   try {
     const r = await fetch(url, { method: 'POST' }), text = await r.text();
     if (!r.ok) throw 0;
-    document.querySelectorAll('button.on:not(#upauto)').forEach(b => b.classList.remove('on'));
+    document.querySelectorAll('button.on:not(#upauto):not(#parts)').forEach(b => b.classList.remove('on'));
     if (button) button.classList.add('on');
     say(text === 'ok' ? 'Showing: ' + button.textContent : text);
     return true;
@@ -166,12 +172,19 @@ $('upauto').onclick = async () => {
   try { await fetch('/update?auto=' + ($('upauto').classList.contains('on') ? 0 : 1), { method: 'POST' }); } catch (e) { say('Pogo did not answer. Same Wi-Fi?'); }
   more();
 };
+$('parts').onclick = async () => {
+  try { await fetch('/parts?on=' + ($('parts').classList.contains('on') ? 0 : 1), { method: 'POST' }); } catch (e) { say('Pogo did not answer. Same Wi-Fi?'); }
+  more();
+};
 $('qr').onclick = () => { stop(); call('/show?card=qr', $('qr')); };
 $('mine').onclick = async () => { await call('/phone?e=mine', null); more(); };
 const ago = s => s < 90 ? 'just now' : s < 5400 ? Math.round(s / 60) + ' min ago' : Math.round(s / 3600) + ' h ago';
 async function more() {
   try {
-    const u = await (await fetch('/update')).json(), p = await (await fetch('/phone')).json();
+    const u = await (await fetch('/update')).json(), p = await (await fetch('/phone')).json(), c = await (await fetch('/parts')).json();
+    $('partsbox').hidden = !c.screen;
+    $('parts').textContent = 'Parts check: ' + (c.on ? 'on' : 'off');
+    $('parts').classList.toggle('on', c.on);
     $('upauto').textContent = 'Install by itself: ' + (u.auto ? 'on' : 'off');
     $('upauto').classList.toggle('on', u.auto);
     $('upver').textContent = 'Version ' + u.version;
